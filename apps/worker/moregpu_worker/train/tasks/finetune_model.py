@@ -123,7 +123,7 @@ class FinetuneModelTask(TrainTask):
 
     def _crit(self, out, y):
         if self.objective == "segment":
-            return L.dice_ce(out.float(), y[:, None])
+            return L.dice_ce(out.float(), y[:, None], batch=bool(self.cfg.get("batch_dice", False)))
         if self.objective == "classify":
             return F.cross_entropy(out.float(), y)
         return F.mse_loss(out.float().squeeze(-1), y.float())

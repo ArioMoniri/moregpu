@@ -75,6 +75,7 @@ class _VisionBase(TrainTask):
         self.kind = cfg.get("kind", "2p5d")
         self.keep_inner_state = bool(cfg.get("keep_inner_state", True))
         self.num_classes = int(cfg["num_classes"])
+        self.batch_dice = bool(cfg.get("batch_dice", False))
         if cfg.get("synthetic"):
             syn = {"kind": self.kind, **cfg["synthetic"]}
             self.data = SyntheticSeg(**syn) if self.task == "segment" else SyntheticVolumes(**syn)
@@ -216,7 +217,8 @@ class _VisionBase(TrainTask):
         raise ValueError(f"unknown export format {fmt!r}")
 
     def describe(self) -> dict:
-        return {**super().describe(), "kind": self.kind, "mode": self.mode, "num_classes": self.num_classes}
+        return {**super().describe(), "kind": self.kind, "mode": self.mode, "num_classes": self.num_classes,
+                "batch_dice": self.batch_dice}
 
 
 class SegmentTask(_VisionBase):
@@ -226,7 +228,7 @@ class SegmentTask(_VisionBase):
         return self.data.masks(refs).to(self.ctx.device)
 
     def _criterion(self, out, y):
-        return L.dice_ce(out.float(), y[:, None])
+        return L.dice_ce(out.float(), y[:, None], batch=self.batch_dice)
 
     @torch.no_grad()
     def evaluate(self, refs: list, kind: str) -> dict:

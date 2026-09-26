@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   RankMe as published (uncentred) is still reported as `rankme`. On real CT, mean-pooled ViT features share a large
   common vector, so the uncentred RankMe reads ~1.1 at random init and drops further in healthy training. That
   stopped every pilot run at its first monitor.
+- `segment` (and `finetune_model` segment objective) take `batch_dice` (MONAI `DiceLoss(batch=True)`, nnU-Net's 2D
+  default). Per-sample soft Dice charges ~1 for a class absent from a slice. Trained on mostly lesion-free CT slices,
+  it taught a real fine-tune never to predict the lesion class. Off by default, so the MONAI goldens are unchanged.
 - The JEPA probe batch is spread evenly over the manifest instead of taking its first `probe_batch` entries, which
   are adjacent slices of one volume.
 
