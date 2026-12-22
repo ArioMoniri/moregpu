@@ -73,7 +73,8 @@ def sweep(dev, limit=6):
                     loose = dev != "cpu" and (op in RANDOM or op in MANY_ANSWERS or bool(s.kwargs.get("dropout_p")))
                     same = len(got) == len(want) and all(g.shape == w.shape if loose else close(g, w.detach().resolve_conj(), 1e-5 if dev == "cpu" else 2e-3) for g, w in zip(got, want))
                     if same: ok += 1
-                    else: bad.append((op, str(dt), "different result"))
+                    else: bad.append((op, str(dt), "different result: " + ", ".join(f"{tuple(w.shape)} off by {(g - w).abs().max().item():.2g} of {w.abs().max().item():.2g}"
+                                                                                  if g.shape == w.shape and g.dtype == w.dtype and g.is_floating_point() else f"{tuple(g.shape)} {g.dtype}" for g, w in zip(got, want)))
                 except Exception as e:
                     bad.append((op, str(dt), f"{type(e).__name__}: {str(e)[:160]}"))
     return ok, bad, seen

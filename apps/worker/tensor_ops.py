@@ -210,6 +210,13 @@ def _call(fn, args, kw, dev):
 
 def run(p: dict, dev: str) -> dict:
     """Run one program. Call only from the worker's compute thread."""
+    # On Ampere and newer, PyTorch lets float32 convolutions use TF32, which reads 10 bits of each input. Maths gets all of them.
+    was, torch.backends.cudnn.allow_tf32 = torch.backends.cudnn.allow_tf32, False
+    try: return _run(p, dev)
+    finally: torch.backends.cudnn.allow_tf32 = was
+
+
+def _run(p: dict, dev: str) -> dict:
     steps, outputs, grad = p.get("steps"), p.get("outputs"), p.get("grad") or {}
     if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps): raise ValueError("a program needs steps: [{op, args, out}]")
     if len(steps) > MAX_STEPS: raise ValueError(f"a program may have at most {MAX_STEPS} steps")

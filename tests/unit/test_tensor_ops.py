@@ -101,3 +101,12 @@ def test_an_operation_without_a_gpu_kernel_runs_on_the_cpu():
 def test_take_along_dim_accepts_negative_indices():
     T._guard_indices("take_along_dim", [torch.arange(5.0), torch.tensor([-5]), 0], {})
     with pytest.raises((ValueError, IndexError)): T._guard_indices("take_along_dim", [torch.arange(5.0), torch.tensor([5]), 0], {})
+
+
+def test_programs_run_without_tf32_and_leave_the_setting_alone(monkeypatch):
+    seen = []
+    monkeypatch.setattr(T, "_run", lambda p, dev: seen.append(torch.backends.cudnn.allow_tf32) or 1 / p["x"])
+    before = torch.backends.cudnn.allow_tf32
+    T.run({"x": 1}, "cpu")
+    with pytest.raises(ZeroDivisionError): T.run({"x": 0}, "cpu")
+    assert seen == [False, False] and torch.backends.cudnn.allow_tf32 == before

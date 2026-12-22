@@ -71,6 +71,21 @@ With `MOREGPU_BATCH=16` on a worker, `/model/generate` requests that arrive whil
 time. It is off by default and on in the Kubernetes manifests. In fp32 the answers are the ones each request would get alone; in half
 precision a near-tie between two words can fall the other way. A batched request does not use the prefix cache.
 
+## Measured
+
+One AWS `g6e.2xlarge` (NVIDIA L40S, 48 GB) with six worker pods sharing the GPU, `WIDE=--large REPLICAS=6 bash scripts/aws_gpu_test.sh run`:
+
+| | |
+|---|---|
+| Qwen2.5-7B, bf16, one request at a time | 23 tokens/s |
+| The same, 16 at once with `MOREGPU_BATCH=16` | 141 tokens/s; 3 of 4 compared answers identical to running alone |
+| Qwen2.5-3B, fp16, sharded over the six pods | same 12 tokens as the whole model |
+| Whisper large-v3-turbo, a 6 s clip | 0.30 s, no word errors |
+| A pod deleted under 24 clients | 411 of 411 requests answered, same tokens |
+
+The six pods share one GPU, so this shows that sharding is correct, not that it is fast. Machines with several GPUs were not tested.
+The workers' default 60% duty ceiling was on.
+
 ## Operations
 
 **`t.` (torch)** abs acos acosh add addbmm addcdiv addcmul addmm addmv addr all allclose amax amin aminmax angle any arange argmax
