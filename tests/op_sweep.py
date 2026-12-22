@@ -44,6 +44,12 @@ def close(a, b, tol):
     return torch.equal(a, b)
 
 
+def gap(g, w):
+    if g.shape != w.shape or g.dtype != w.dtype: return f"{tuple(g.shape)} {g.dtype} instead of {tuple(w.shape)} {w.dtype}"
+    g, w = (t.to(torch.complex128 if t.is_complex() else torch.float64) for t in (g, w))
+    return f"{tuple(w.shape)} off by {(g - w).abs().max().item():.2g}, largest value {w.abs().max().item():.2g}"
+
+
 def sweep(dev, limit=6):
     from torch.testing._internal.common_methods_invocations import op_db
     ok, bad, seen = 0, [], set()
@@ -73,8 +79,7 @@ def sweep(dev, limit=6):
                     loose = dev != "cpu" and (op in RANDOM or op in MANY_ANSWERS or bool(s.kwargs.get("dropout_p")))
                     same = len(got) == len(want) and all(g.shape == w.shape if loose else close(g, w.detach().resolve_conj(), 1e-5 if dev == "cpu" else 2e-3) for g, w in zip(got, want))
                     if same: ok += 1
-                    else: bad.append((op, str(dt), "different result: " + ", ".join(f"{tuple(w.shape)} off by {(g - w).abs().max().item():.2g} of {w.abs().max().item():.2g}"
-                                                                                  if g.shape == w.shape and g.dtype == w.dtype and g.is_floating_point() else f"{tuple(g.shape)} {g.dtype}" for g, w in zip(got, want)))
+                    else: bad.append((op, str(dt), "different result: " + ", ".join(gap(g, w) for g, w in zip(got, want))))
                 except Exception as e:
                     bad.append((op, str(dt), f"{type(e).__name__}: {str(e)[:160]}"))
     return ok, bad, seen

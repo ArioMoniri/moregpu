@@ -211,9 +211,9 @@ def _call(fn, args, kw, dev):
 def run(p: dict, dev: str) -> dict:
     """Run one program. Call only from the worker's compute thread."""
     # On Ampere and newer, PyTorch lets float32 convolutions use TF32, which reads 10 bits of each input. Maths gets all of them.
-    was, torch.backends.cudnn.allow_tf32 = torch.backends.cudnn.allow_tf32, False
-    try: return _run(p, dev)
-    finally: torch.backends.cudnn.allow_tf32 = was
+    c = torch.backends.cudnn
+    with c.flags(enabled=c.enabled, benchmark=c.benchmark, benchmark_limit=c.benchmark_limit, deterministic=c.deterministic, allow_tf32=False):
+        return _run(p, dev)
 
 
 def _run(p: dict, dev: str) -> dict:
