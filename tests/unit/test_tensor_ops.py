@@ -84,3 +84,20 @@ def test_good_indices_pass_the_guard():
                                    ({"steps": [{"op": "ones", "args": [[2]]}], "outputs": ["a"]}, "needs `out`")])
 def test_mistakes_are_explained(p, msg):
     with pytest.raises(ValueError, match=msg): T.run(p, "cpu")
+
+
+def test_an_operation_without_a_gpu_kernel_runs_on_the_cpu():
+    seen = []
+    def fn(x, device=None):
+        seen.append(device)
+        if device != "cpu": raise RuntimeError("\"addmm_cuda\" not implemented for 'Long'")
+        return x + 1
+    r = T._call(fn, [torch.zeros(2)], {"device": "cuda"}, "meta")
+    assert seen == ["cuda", "cpu"] and r.device.type == "meta"
+    def broken(x): raise RuntimeError("shapes do not match")
+    with pytest.raises(RuntimeError, match="shapes"): T._call(broken, [torch.zeros(2)], {}, "meta")
+
+
+def test_take_along_dim_accepts_negative_indices():
+    T._guard_indices("take_along_dim", [torch.arange(5.0), torch.tensor([-5]), 0], {})
+    with pytest.raises((ValueError, IndexError)): T._guard_indices("take_along_dim", [torch.arange(5.0), torch.tensor([5]), 0], {})

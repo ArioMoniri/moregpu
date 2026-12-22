@@ -83,7 +83,7 @@ if __name__ == "__main__":
     dev = sys.argv[1] if len(sys.argv) > 1 else "cpu"
     ok, bad, seen = sweep(dev)
     names = sorted({b[0] for b in bad})
-    for b in {b[0]: b for b in bad}.values(): print("  differs:", *b)
+    for b in {b[:2]: b for b in bad}.values(): print("  differs:", *b)
     print(f"[{'FAIL' if bad else 'PASS'}] op sweep on {dev}: {ok} calls over {len(seen)} operations match the CPU; {len(names)} operations do not")
     print("  not in PyTorch's samples:", " ".join(sorted(to.OPS - seen)))
     sys.exit(1 if bad else 0)

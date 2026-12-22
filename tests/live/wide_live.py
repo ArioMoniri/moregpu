@@ -122,12 +122,12 @@ def batching(pool, big):
 
 
 def sharding(pool, big):
-    model = "Qwen/Qwen2.5-3B-Instruct" if big else "HuggingFaceTB/SmolLM2-135M-Instruct"; ids = [785, 6722, 315, 9625, 374] if big else [504, 3575, 282, 4649, 314]
+    model = "Qwen/Qwen2.5-3B-Instruct" if big else "Qwen/Qwen2.5-0.5B-Instruct"; ids = [785, 6722, 315, 9625, 374]
     free = {w["id"]: w.get("memMB") for w in pool.workers()}
     r = pool.shard_load(model, id="sh", fp16=big); print(f"\n== {model} sharded over {len(r['stages'])} workers ==", flush=True)
     held = [s.get("params_held", 0) for s in r["stages"]]; got = pool.shard_generate(ids, 12, id="sh"); pool._req("/model/shard_unload", "POST", {"id": "sh"})
     pool.model_load(model, id="whole", fp16=big); want = pool.generate(ids, 12, id="whole"); pool.model_unload("whole")
-    check(len(r["stages"]) == len(free) and got == want, f"{len(held)} stages holding {min(held) / 1e6:.0f}-{max(held) / 1e6:.0f}M parameters each give the same tokens as the whole model")
+    check(len(r["stages"]) == len(free) and got == want, f"{len(held)} stages holding {min(held) / 1e6:.0f}-{max(held) / 1e6:.0f}M parameters each give the same tokens as the whole model {'' if got == want else (got, want)}")
 
 
 def main():

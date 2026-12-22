@@ -3,7 +3,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: moregpu
-resources: [../base]
+resources: [../base, cache.yaml]
 patches:
   - target: { kind: Deployment, name: moregpu-worker }
     patch: |
@@ -11,3 +11,4 @@ patches:
       - { op: add, path: /spec/template/spec/runtimeClassName, value: nvidia }
       - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: NVIDIA_VISIBLE_DEVICES, value: all } }
       - { op: add, path: /spec/template/spec/containers/0/env/-, value: { name: NVIDIA_DRIVER_CAPABILITIES, value: "compute,utility" } }
+      - { op: replace, path: /spec/template/spec/volumes/0, value: { name: cache, persistentVolumeClaim: { claimName: moregpu-model-cache } } }

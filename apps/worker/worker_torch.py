@@ -735,6 +735,10 @@ def model_forward(payload: dict) -> dict:
         res["top"] = [[int(a), float(b)] for a, b in zip(i.tolist(), v.tolist())]
     return res
 
+# Checkpoints may ask for a repetition penalty in generation_config.json (Qwen2.5: 1.05-1.1), and generate() applies it even when
+# decoding greedily. /model/generate promises the plain argmax, which is also what a sharded model gives.
+GREEDY = {"do_sample": False, "repetition_penalty": 1.0, "no_repeat_ngram_size": 0}
+
 def model_generate(payload: dict) -> dict:
     """Greedy generation entirely on the worker (HF's internal KV cache) — the whole decode in ONE
     round-trip. Returns just the new token ids."""
@@ -747,7 +751,7 @@ def model_generate(payload: dict) -> dict:
     MODELS[mid] = MODELS.pop(mid)                           # mark most-recently-used → genuine LRU
     ids = torch.tensor(payload["input_ids"], dtype=torch.long, device=DEV).unsqueeze(0)
     attn = torch.ones_like(ids)
-    kw = {"max_new_tokens": n, "do_sample": False, "use_cache": True, "attention_mask": attn}
+    kw = {"max_new_tokens": n, **GREEDY, "use_cache": True, "attention_mask": attn}
     eos = getattr(model.config, "eos_token_id", None)
     if eos is not None:
         kw["pad_token_id"] = eos[0] if isinstance(eos, (list, tuple)) else eos
@@ -800,7 +804,7 @@ def generate_batch(payloads: list) -> list:
     mask = torch.tensor([[0] * (width - len(r[1])) + [1] * len(r[1]) for r in rows], device=DEV)
     t0 = time.perf_counter()
     with torch.no_grad():
-        new = model.generate(ids, attention_mask=mask, max_new_tokens=most, do_sample=False, use_cache=True, pad_token_id=pad)[:, width:].tolist()
+        new = model.generate(ids, attention_mask=mask, max_new_tokens=most, **GREEDY, use_cache=True, pad_token_id=pad)[:, width:].tolist()
     ms = (time.perf_counter() - t0) * 1000
     for (i, _, n), toks in zip(rows, new):
         toks = toks[:n]

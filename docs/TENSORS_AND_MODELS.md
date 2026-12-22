@@ -35,6 +35,7 @@ curl -s $BASE/tensor -H "authorization: Bearer $TOKEN" -H "content-type: applica
 - `seed` makes random operations repeatable on the same kind of device; a CPU and a GPU draw different numbers.
 - Indices are checked first, because on CUDA a bad index would destroy the worker's GPU context. A few operations with other such
   traps (`F.ctc_loss`, `F.embedding_bag`, `multinomial`, `bernoulli`, `F.max_unpool*`…) run on the worker's CPU instead.
+- An operation the GPU has no kernel for, such as an integer matrix product on CUDA, runs on the worker's CPU.
 - dtypes: float16, bfloat16, float32, float64, complex64, complex128, int8–int64, uint8, bool. bfloat16 reaches numpy as float32.
 
 ## Any Transformers model

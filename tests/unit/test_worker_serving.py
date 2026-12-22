@@ -129,3 +129,10 @@ def test_serving_dtype(monkeypatch):
     monkeypatch.setattr(W, "DEV", "cuda")
     assert [W._serve_dtype(c) for c in ({}, {"fp16": True}, {"dtype": "bf16"})] == [torch.float32, torch.float16, torch.bfloat16]
     with pytest.raises(ValueError): W._serve_dtype({"dtype": "int3"})
+
+
+def test_generate_is_the_plain_argmax_whatever_the_checkpoint_prefers():
+    m = W.MODELS["m"] = tiny("llama"); ids = [[5, 6, 7], [9, 8, 7, 6]]; want = [cold(m, i) for i in ids]
+    m.generation_config.repetition_penalty, m.generation_config.no_repeat_ngram_size = 50.0, 1
+    assert [gen(i)["tokens"] for i in ids] == want
+    assert [r["tokens"] for r in W.generate_batch([{"id": "m", "input_ids": i, "max_new_tokens": 8} for i in ids])] == want

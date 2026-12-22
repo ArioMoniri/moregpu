@@ -14,7 +14,7 @@ for an operation that returns several tensors. JSON has no slices, so arguments 
 {"ellipsis": true}, {"dtype": "float16"}, {"num": "inf"|"-inf"|"nan"} and {"complex": [re, im]}.
 """
 from __future__ import annotations
-import base64, math, os, time
+import base64, math, os, re, time
 
 import numpy as np
 import torch
@@ -81,7 +81,9 @@ _NO_KW = {"out", "device", "pin_memory", "generator", "layout", "names"}
 _DIM_INDEXED = {n: ("dim", "index") for n in ("gather", "scatter", "scatter_add", "scatter_reduce", "index_select", "index_add", "index_copy",
                                               "index_fill", "index_reduce")}
 _ON_CPU = {"bernoulli", "multinomial", "put", "index_put", "F.binary_cross_entropy", "F.ctc_loss", "F.embedding_bag", "F.max_unpool1d",
-           "F.max_unpool2d", "F.max_unpool3d", "F.multi_margin_loss", "F.multilabel_margin_loss", "unravel_index", "F.one_hot", "bincount"}
+           "F.max_unpool2d", "F.max_unpool3d", "F.multi_margin_loss", "F.multilabel_margin_loss", "unravel_index", "F.one_hot", "bincount",
+           "tensor_split", "linalg.lstsq"}  # tensor_split wants its indices there; CUDA's lstsq is wrong for rank-deficient input
+_NO_KERNEL = re.compile(r"not implemented for|Could not run '|not supported for |not supported on CUDA")  # e.g. integer matmul on CUDA
 
 
 def encode(t: torch.Tensor) -> dict:
@@ -165,7 +167,7 @@ def _guard_indices(op, args, kw):
     if op in _DIM_INDEXED: _check_range(op, get(2, "index"), x.shape[int(get(1, "dim"))] if x.ndim else 1)
     elif op == "take": _check_range(op, get(1, "index"), x.numel(), -x.numel())
     elif op == "take_along_dim":
-        d = get(2, "dim"); _check_range(op, get(1, "indices"), x.numel() if d is None else x.shape[int(d)])
+        d = get(2, "dim"); n = x.numel() if d is None else x.shape[int(d)]; _check_range(op, get(1, "indices"), n, -n)
     elif op == "F.embedding": _check_range(op, x, get(1, "weight").shape[0])
     elif op in ("F.cross_entropy", "F.nll_loss"):
         t = get(1, "target")
@@ -194,6 +196,16 @@ def _guard_size(op, fn, args, kw, live):
         try: need = _bytes(fn(*_map(args, lambda t: t.to("meta")), **{**_map(kw, lambda t: t.to("meta")), **({"device": "meta"} if op in _FACTORY or "device" in kw else {})}))
         except Exception: return  # not every operation has a shape rule; a genuine mistake is reported by the real call
     if live + need > MAX_BYTES: raise ValueError(f"{op}: the program would hold {(live + need) / 2**30:.1f} GiB, over the {MAX_BYTES / 2**30:.1f} GiB cap (MOREGPU_TENSOR_MAX_BYTES)")
+
+
+def _call(fn, args, kw, dev):
+    """Run one operation; if the GPU has no kernel for it (or for this dtype), run it on the CPU. Results end up on `dev`."""
+    try: r = fn(*args, **kw)
+    except (RuntimeError, NotImplementedError) as e:
+        if dev == "cpu" or not _NO_KERNEL.search(str(e)): raise
+        cpu = _map(kw, lambda t: t.cpu())
+        r = fn(*_map(args, lambda t: t.cpu()), **{**cpu, **({"device": "cpu"} if "device" in cpu else {})})
+    return _map(r, lambda t: t.to(dev))
 
 
 def run(p: dict, dev: str) -> dict:
@@ -232,7 +244,7 @@ def run(p: dict, dev: str) -> dict:
                 if dev != "cpu":
                     if op in _ON_CPU: args, kw = _map(args, lambda t: t.cpu()), _map(kw, lambda t: t.cpu())
                     else: _guard_indices(op, args, kw)
-                r = _map(fn(*args, **kw), lambda t: t.to(dev))
+                r = _call(fn, args, kw, dev)
             except (ValueError, TypeError, RuntimeError, IndexError, AttributeError, NotImplementedError) as e:
                 if "out of memory" in str(e).lower() or "device-side assert" in str(e): raise
                 raise ValueError(f"step {i} ({op}): {str(e).splitlines()[0][:400] if str(e) else type(e).__name__}") from e

@@ -41,6 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Sharding moves only a worker's own layers to its GPU. It used to move the whole model first, so a model too big for one GPU could
   not be sharded without `push`.
+- `/model/generate` is now the plain argmax for every checkpoint. It used to apply a repetition penalty from the checkpoint's
+  `generation_config.json` (Qwen2.5 has one), so a sharded model answered differently. `/model/chat` still follows the checkpoint;
+  `/model/shard_chat` does not.
 - `MOREGPU_MAX_RESIDENT_MODELS` is one limit across text, speech and world models. Workers now report which models they evicted, so
   the coordinator no longer routes to a model that is gone.
 - Loading an `id` that already names a different model returns 409 instead of silently replacing it.
