@@ -28,6 +28,7 @@ spec:
         # seed the pool identity once; afterwards the volume's copy wins, because key rotation is written back to it
         - name: seed
           image: moregpu-coordinator
+          imagePullPolicy: IfNotPresent
           command: [sh, -c, "[ -f /data/pool.json ] || install -m 600 /secret/pool.json /data/pool.json"]
           securityContext: &locked { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
           volumeMounts: [{ name: data, mountPath: /data }, { name: pool, mountPath: /secret, readOnly: true }]
