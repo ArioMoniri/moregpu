@@ -71,6 +71,20 @@ plan["actions"], plan["cost"], plan["baseline_cost"]   # baseline = the cost of 
 - V-JEPA 2 encoders predict video but take no actions, so `rollout` and `plan` refuse them. The action-conditioned V-JEPA 2-AC
   is on the [plan](PLAN.md).
 
+## Measured
+
+Median of a few calls after one warm-up, through the whole pool (client, coordinator, sealed connection, worker), December 2026.
+T4: an AWS `g4dn.xlarge` whose two worker pods share the GPU. CPU: a 4-core cloud container.
+
+| | Tesla T4 | CPU |
+|---|---|---|
+| Synthesise 5.8 s of speech (MMS-TTS) | 0.17 s | 2.0 s |
+| Transcribe it (Whisper tiny.en) | 0.21 s | 0.66 s |
+| LeWM plan, 128 samples × 5 iterations | 0.31 s | 1.5 s |
+| V-JEPA 2 ViT-L surprise, 16 frames | 1.5 s | 16 s |
+
+LeWM planning cost and V-JEPA 2 surprise agree between the two to at least five decimals.
+
 ## Routing between replicas
 
 With several replicas the coordinator sends each request where `overlap_weight × blocks still to compute + requests in flight` is

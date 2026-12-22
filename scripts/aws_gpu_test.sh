@@ -83,7 +83,7 @@ exec > >(tee /var/log/moregpu-test.log) 2>&1
 say() { echo "MGTEST \$*" > /dev/console; }
 finish() { rc=\$?; say "END exit=\$rc"; sleep 600; shutdown -P now; }
 trap finish EXIT
-set -euxo pipefail
+set -euo pipefail
 export HOME=/root DEBIAN_FRONTEND=noninteractive
 say "START $1"
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader | while read -r l; do say "GPU \$l"; done
