@@ -555,6 +555,13 @@ def _prefix_ok(model) -> bool:
     if getattr(c, "sliding_window", None) and getattr(c, "use_sliding_window", True): return False
     return set(getattr(c, "layer_types", None) or ["full_attention"]) == {"full_attention"}
 
+def _err(e: BaseException) -> str:
+    """Error text for the caller, with the root cause: libraries wrap a rate limit or DNS failure in "check your connection"."""
+    root, seen = e, {id(e)}
+    while (nxt := root.__cause__ or (None if root.__suppress_context__ else root.__context__)) is not None and id(nxt) not in seen:
+        root = nxt; seen.add(id(nxt))
+    return str(e) if root is e or str(root) in str(e) else f"{e} [cause: {type(root).__name__}: {str(root)[:300]}]"
+
 def model_load(cfg: dict) -> dict:
     if cfg.get("task"): return modal_load(cfg)
     from transformers import AutoModelForCausalLM, AutoConfig
@@ -1862,7 +1869,7 @@ async def run():
                         sealed = seal(key, json.dumps(res).encode())
                         await ws_send({"t": reply, "reqId": reqId, "ok": True, "sealed": sealed})
                     except Exception as e:
-                        await ws_send({"t": reply, "reqId": reqId, "ok": False, "error": str(e)})
+                        await ws_send({"t": reply, "reqId": reqId, "ok": False, "error": _err(e)})
 
                 async def handle_cache(mm):
                     try:

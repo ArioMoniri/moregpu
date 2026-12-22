@@ -71,3 +71,14 @@ def test_one_cap_covers_text_and_modal_models_and_reports_evictions(tmp_path):
 def test_node_advertises_tasks_and_memory():
     assert {"kernel", "resident", "train", "stt", "tts", "world", "prefix"} <= set(W._caps())
     assert W._free_mem_mb() > 0
+
+
+def test_error_text_names_the_root_cause():
+    def load():
+        try:
+            try: raise ConnectionError("429 Client Error: Too Many Requests")
+            except ConnectionError as e: raise OSError("check your connection") from e
+        except OSError: raise ValueError("no readable config.json")
+    with pytest.raises(ValueError) as e: load()
+    assert W._err(e.value) == "no readable config.json [cause: ConnectionError: 429 Client Error: Too Many Requests]"
+    assert W._err(ValueError("plain")) == "plain"
