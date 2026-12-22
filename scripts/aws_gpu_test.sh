@@ -20,7 +20,7 @@ MAX_MINUTES="${MAX_MINUTES:-60}"; TYPES="${INSTANCE_TYPES:-g4dn.xlarge g5.xlarge
 REPO_URL="${REPO_URL:-https://github.com/ArioMoniri/moregpu.git}"
 APP_TAG="moregpu-gpu-test"                       # every resource carries App=$APP_TAG; cleanup trusts only this tag
 FILTER="Name=tag:App,Values=$APP_TAG"
-LIVE="Name=instance-state-name,Values=pending,running,stopping,stopped"
+LIVE="Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down"
 
 instances() { aws ec2 describe-instances --filters "$FILTER" "$LIVE" "$@" --query 'Reservations[].Instances[].InstanceId' --output text; }
 volumes() { aws ec2 describe-volumes --filters "$FILTER" --query 'Volumes[].VolumeId' --output text; }
@@ -160,7 +160,11 @@ run() {
   local deadline=$((SECONDS + MAX_MINUTES * 60))
   while [ $SECONDS -lt $deadline ]; do
     sleep "${POLL_SECONDS:-15}"
-    out="$(aws ec2 get-console-output --instance-id "$iid" --latest --query Output --output text 2>/dev/null | tr -d '\r' | grep -a 'MGTEST ' | sed 's/^.*MGTEST //' || true)"
+    out="$(aws ec2 get-console-output --instance-id "$iid" --latest --query Output --output text 2>&1)" || case "$out" in
+      *UnauthorizedOperation*|*AccessDenied*) echo "these credentials may not call ec2:GetConsoleOutput, so the results could never be read: stopping" >&2; return 1 ;;
+      *) continue ;;
+    esac
+    out="$(printf '%s\n' "$out" | tr -d '\r' | grep -a 'MGTEST ' | sed 's/^.*MGTEST //' || true)"
     line="$(printf '%s\n' "$out" | tail -n +$((seen + 1)))"
     if [ -n "$out" ] && [ -n "$line" ]; then printf '%s\n' "$line"; seen="$(printf '%s\n' "$out" | wc -l)"; fi
     case "$out" in *"END exit=0"*) rc=0; break ;; *"END exit="*) break ;; esac

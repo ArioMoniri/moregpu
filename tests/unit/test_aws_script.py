@@ -17,7 +17,9 @@ elif op == "run-instances":
     s["user_data"] = sys.stdin.read(); err = s["launch"].pop(0) if s["launch"] else ""
     if err: save(); sys.exit(err)
     have["instances"] = ["i-1"]; have["volumes"] = ["vol-1"]; print("i-1")
-elif op == "terminate-instances": have.pop("instances"); have.pop("volumes"); print("i-1 shutting-down")
+elif op == "terminate-instances": s["stopping"] = True; print("i-1 shutting-down")
+elif op == "wait": s["stopping"] = False; have.pop("instances", 0); have.pop("volumes", 0)
+elif op == "describe-instances" and s.get("stopping") and "shutting-down" not in arg: print("")
 elif op == "get-console-output": print(s["console"])
 elif op.startswith("create-") and op[7:] in KIND:
     k = KIND[op[7:]]; have.setdefault(k, []).append("%%s-%%d" %% (op[7:], len(have.get(k, [])))); print(have[k][-1])
@@ -99,3 +101,17 @@ def test_starts_nothing_without_permission_to_look(aws):
     out = (p := aws(deny=["describe-instances"], deny_after_launch=False)).communicate(timeout=30)[0]
     assert p.returncode == 2 and "not starting anything" in out
     assert not any(" create-" in c or "run-instances" in c for c in aws.state()["calls"])
+
+
+def test_stops_at_once_when_results_cannot_be_read(aws):
+    rc, out, _ = finish(aws(deny=["get-console-output"]), aws)
+    assert rc != 0 and "ec2:GetConsoleOutput" in out and "cleanup verified" in out
+
+
+def test_cleanup_waits_for_a_machine_that_is_already_shutting_down(aws, tmp_path):
+    p = aws("MGTEST END exit=0"); finish(p, aws)
+    state = aws.state(); state.update(have={"instances": ["i-1"], "volumes": ["vol-1"], "vpcs": ["vpc-0"]}, stopping=True)
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    r = subprocess.run(["bash", "scripts/aws_gpu_test.sh", "cleanup"], cwd=REPO, text=True, capture_output=True, timeout=30,
+                       env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "FAKE_AWS": str(tmp_path / "state.json"), "POLL_SECONDS": "0.1"})
+    assert r.returncode == 0 and aws.state()["have"] == {}, r.stdout + r.stderr

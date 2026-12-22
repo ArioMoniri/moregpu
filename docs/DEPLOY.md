@@ -51,6 +51,7 @@ clean up by hand:
 bash scripts/aws_gpu_test.sh cleanup
 ```
 
+The credentials must allow `ec2:GetConsoleOutput`; without it the script stops at once, because it could never read the results.
 The AWS account needs quota for "Running On-Demand G and VT instances" (4 vCPU). If its policy requires certain tags, pass
 `EXTRA_TAGS="Key=Value"`. The *AWS GPU pods* workflow runs the same script from GitHub; it is manual and needs the `AWS_ROLE_ARN`
 repository variable.
