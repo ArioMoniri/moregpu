@@ -6,28 +6,27 @@ import pytest
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 FAKE = r'''#!%s
 import json, os, sys
-p = os.environ["FAKE_AWS"]; s = json.load(open(p)); a = sys.argv[1:]; op = a[1]; arg = " ".join(a)
+p = os.environ["FAKE_AWS"]; s = json.load(open(p)); a = sys.argv[1:]; op = a[1]; arg = " ".join(a); have = s["have"]
 s["calls"].append(arg)
-def out(x): print(x)
-if op == "describe-images": out("ami-1")
-elif op == "describe-vpcs": out("vpc-1")
-elif op == "describe-subnets": out("subnet-a\tsubnet-b")
-elif op == "create-security-group": s["sg"] = "sg-1"; out("sg-1")
-elif op == "describe-security-groups": out(s["sg"])
-elif op == "delete-security-group":
-    assert not s["instance"], "security group deleted while an instance still uses it"
-    s["sg"] = ""
+def save(): json.dump(s, open(p, "w"))
+if s["deny"] and ("instances" in have or not s["deny_after_launch"]) and op in s["deny"]: save(); sys.exit("UnauthorizedOperation")
+KIND = {"vpc": "vpcs", "subnet": "subnets", "route-table": "route-tables", "internet-gateway": "internet-gateways", "security-group": "security-groups"}
+if op == "describe-images": print("ami-1")
+elif op == "describe-availability-zones": print("za\tzb")
 elif op == "run-instances":
-    s["user_data"] = sys.stdin.read()
-    if s["launch"]: err = s["launch"].pop(0)
-    else: err = ""
-    if err: json.dump(s, open(p, "w")); sys.exit(err)
-    s["instance"] = "i-1"; out("i-1")
-elif op == "describe-instances": out(s["instance"])
-elif op == "terminate-instances": s["instance"] = ""; out("i-1 shutting-down")
-elif op == "describe-volumes": out("vol-1" if s["instance"] else "")
-elif op == "get-console-output": out(s["console"])
-json.dump(s, open(p, "w"))
+    s["user_data"] = sys.stdin.read(); err = s["launch"].pop(0) if s["launch"] else ""
+    if err: save(); sys.exit(err)
+    have["instances"] = ["i-1"]; have["volumes"] = ["vol-1"]; print("i-1")
+elif op == "terminate-instances": have.pop("instances"); have.pop("volumes"); print("i-1 shutting-down")
+elif op == "get-console-output": print(s["console"])
+elif op.startswith("create-") and op[7:] in KIND:
+    k = KIND[op[7:]]; have.setdefault(k, []).append("%%s-%%d" %% (op[7:], len(have.get(k, [])))); print(have[k][-1])
+elif op.startswith("delete-"):
+    k = KIND[op[7:]]
+    if "instances" in have or (k == "route-tables" and have.get("subnets")) or (k == "vpcs" and set(have) != {"vpcs"}): sys.exit("DependencyViolation")
+    have[k].remove(a[-1]); have[k] or have.pop(k)
+elif op.startswith("describe-"): print("\t".join(have.get(op[9:], [])))
+save()
 ''' % sys.executable
 
 
@@ -36,8 +35,8 @@ def aws(tmp_path):
     (tmp_path / "aws").write_text(FAKE); (tmp_path / "aws").chmod(0o755)
     state = tmp_path / "state.json"
 
-    def start(console="", launch=(), **env):
-        state.write_text(json.dumps({"calls": [], "sg": "", "instance": "", "console": console, "launch": list(launch)}))
+    def start(console="", launch=(), deny=(), deny_after_launch=True, **env):
+        state.write_text(json.dumps({"calls": [], "have": {}, "console": console, "launch": list(launch), "deny": list(deny), "deny_after_launch": deny_after_launch}))
         return subprocess.Popen(["bash", "scripts/aws_gpu_test.sh", "run"], cwd=REPO, text=True, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
                                 "FAKE_AWS": str(state), "REPO_URL": REPO, "POLL_SECONDS": "0.2", **env})
@@ -47,7 +46,7 @@ def aws(tmp_path):
 
 def finish(p, aws):
     out = p.communicate(timeout=30)[0]; s = aws.state()
-    assert s["instance"] == "" and s["sg"] == "", out
+    assert s["have"] == {}, out
     return p.returncode, out, s
 
 
@@ -56,6 +55,7 @@ def test_success_reports_and_cleans_up(aws):
     assert rc == 0 and "RESULT: 9/9" in out and "cleanup verified" in out
     launch = next(c for c in s["calls"] if "run-instances" in c)
     assert "--instance-initiated-shutdown-behavior terminate" in launch and "HttpTokens=required" in launch and "DeleteOnTermination=true" in launch
+    assert all("{Key=Team,Value=ml}" in c for c in s["calls"] if "ec2 create-" in c and "create-route " not in c)
     assert "{Key=Team,Value=ml}" in launch and "{Key=App,Value=moregpu-gpu-test}" in launch
     assert not any("authorize-security-group-ingress" in c for c in s["calls"])
     assert s["user_data"].splitlines()[1] == "shutdown -P +60"  # the self-destruct timer is armed before anything can fail
@@ -83,8 +83,19 @@ def test_interrupt_cleans_up(aws, sig):
     for _ in range(100):
         time.sleep(0.1)
         try:
-            if aws.state()["instance"]: break
+            if "instances" in aws.state()["have"]: break
         except json.JSONDecodeError: pass
     p.send_signal(sig)
     rc, out, _ = finish(p, aws)
     assert rc == 130 and "cleanup verified" in out
+
+
+def test_never_claims_clean_when_aws_does_not_answer(aws):
+    out = (p := aws("MGTEST END exit=0", deny=["describe-instances"])).communicate(timeout=30)[0]
+    assert p.returncode != 0 and "cleanup verified" not in out and "CLEANUP NOT CONFIRMED" in out
+
+
+def test_starts_nothing_without_permission_to_look(aws):
+    out = (p := aws(deny=["describe-instances"], deny_after_launch=False)).communicate(timeout=30)[0]
+    assert p.returncode == 2 and "not starting anything" in out
+    assert not any(" create-" in c or "run-instances" in c for c in aws.state()["calls"])

@@ -40,11 +40,11 @@ that requests continue and the replacement joins. CI does the same on every pull
 bash scripts/aws_gpu_test.sh run
 ```
 
-It starts one GPU machine, runs k3s and the pods above on it, prints the results and deletes everything. The commit must be pushed
+It starts one GPU machine in a temporary network of its own, runs k3s and the pods above on it, prints the results and deletes everything. The commit must be pushed
 first. The machine accepts no inbound connections and has no IAM role; results arrive through its serial console.
 
-**Nothing is left running:** the script terminates the machine on success, error and Ctrl-C, then checks that no machine, security
-group or volume remains. If your computer goes offline, the machine still terminates itself after `MAX_MINUTES` (60). To check or
+**Nothing is left running:** the script terminates the machine on success, error and Ctrl-C, then checks that no machine, disk
+or network remains. If your computer goes offline, the machine still terminates itself after `MAX_MINUTES` (60). To check or
 clean up by hand:
 
 ```bash

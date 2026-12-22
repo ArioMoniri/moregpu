@@ -2,7 +2,7 @@ name: AWS GPU pods
 
 # Starts ONE billable GPU machine, deploys the pods on it, runs the live tests and deletes it. Manual only.
 # Needs a repository variable AWS_ROLE_ARN: a role that trusts GitHub's OIDC provider for this repository and may
-# run/describe/terminate EC2 instances and create/delete a security group.
+# run/describe/terminate EC2 instances and create/delete a VPC and its subnet, route table, gateway and security group.
 on:
   workflow_dispatch:
     inputs:
