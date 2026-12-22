@@ -238,8 +238,11 @@ class MoreGPU:
 
     # ---- resident-model serving (fast: the WHOLE forward runs on the worker, one round-trip per token) ----
     def model_load(self, model: str, id: str | None = None, fp16: bool = False, worker: str | None = None,
-                   push: bool = False) -> dict:
+                   push: bool = False, task: str | None = None, replicas: int | None = None) -> dict:
         """Pin a whole model on a torch worker (frozen, eval). Needs apps/worker/worker_torch.py.
+
+        task: "stt" (Whisper), "tts" (VITS / MMS) or "world" (V-JEPA 2, LeWorldModel); default is a text model.
+        replicas: hold a copy on this many workers — requests are routed between them and survive losing one.
 
         push=True → DOWNLOAD-FREE: the coordinator fetches the weights from HF and streams them to the
         worker, which never touches the hub and stages them in RAM (zero SSD). One-time transfer, so it
@@ -251,7 +254,40 @@ class MoreGPU:
             body["worker"] = worker
         if push:
             body["push"] = True
+        if task:
+            body["task"] = task
+        if replicas:
+            body["replicas"] = replicas
         return self._req("/model/load", "POST", body)
+
+    # ---- speech and world models (load them with model_load(..., task="stt" | "tts" | "world")) ----
+    def transcribe(self, wav: bytes, id: str | None = None, language: str | None = None,
+                   translate: bool = False, verbose: bool = False) -> dict:
+        """Speech → text for a WAV file's bytes: {text}, plus {duration, segments} when verbose."""
+        import uuid
+        fields = {"response_format": "verbose_json" if verbose else "json", "model": id, "language": language}
+        mark = uuid.uuid4().hex
+        parts = [f'--{mark}\r\ncontent-disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items() if v]
+        parts += [f'--{mark}\r\ncontent-disposition: form-data; name="file"; filename="audio.wav"\r\ncontent-type: audio/wav\r\n\r\n'.encode(),
+                  wav, f"\r\n--{mark}--\r\n".encode()]
+        path = "/v1/audio/translations" if translate else "/v1/audio/transcriptions"
+        return json.loads(self._raw(path, b"".join(parts), f"multipart/form-data; boundary={mark}"))
+
+    def speech(self, text: str, id: str | None = None, speed: float = 1.0, seed: int = 0) -> bytes:
+        """Text → speech; returns the bytes of a WAV file."""
+        body = {"input": text, "speed": speed, "seed": seed, **({"model": id} if id else {})}
+        return self._raw("/v1/audio/speech", json.dumps(body).encode(), "application/json")
+
+    def world(self, op: str, id: str | None = None, **payload: Any) -> dict:
+        """World-model call. op: "encode", "surprise", "rollout" or "plan"; clips are
+        frames=<base64 uint8 RGB>, shape=[T, H, W, 3] (see docs/SPEECH_AND_WORLD_MODELS.md)."""
+        return self._req(f"/model/world/{op}", "POST", {**payload, **({"id": id} if id else {})})
+
+    def _raw(self, path: str, data: bytes, content_type: str) -> bytes:
+        req = urllib.request.Request(self.base + path, data=data, method="POST", headers={
+            "content-type": content_type, "authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return r.read()
 
     def model_forward(self, input_ids: Sequence[int], id: str | None = None,
                       return_logits: bool = False, topk: int | None = None) -> dict:

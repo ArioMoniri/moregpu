@@ -1,0 +1,36 @@
+name: AWS GPU pods
+
+# Starts ONE billable GPU machine, deploys the pods on it, runs the live tests and deletes it. Manual only.
+# Needs a repository variable AWS_ROLE_ARN: a role that trusts GitHub's OIDC provider for this repository and may
+# run/describe/terminate EC2 instances and create/delete a security group.
+on:
+  workflow_dispatch:
+    inputs:
+      region: { description: AWS region, default: us-east-2 }
+      extra_tags: { description: "Tags your account requires (Key=Value Key=Value)", default: "" }
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency: { group: aws-gpu, cancel-in-progress: false }
+
+jobs:
+  gpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      AWS_REGION: ${{ inputs.region }}
+      EXTRA_TAGS: ${{ inputs.extra_tags }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-duration-seconds: 5400
+          aws-region: ${{ inputs.region }}
+      - name: Deploy pods on a GPU machine and test them
+        run: bash scripts/aws_gpu_test.sh run
+      - name: Close everything
+        if: always()
+        run: bash scripts/aws_gpu_test.sh cleanup

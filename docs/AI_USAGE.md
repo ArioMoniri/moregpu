@@ -187,6 +187,8 @@ All admin endpoints require `Authorization: Bearer <admin token>`.
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /model/load` · `/model/forward` · `/model/generate` · `/model/unload` | resident-model serving (whole forward on the worker; `generate` = whole decode, one round-trip) |
+| `POST /v1/audio/transcriptions` · `/v1/audio/translations` · `/v1/audio/speech` · `GET /v1/models` | speech, OpenAI-style ([guide](SPEECH_AND_WORLD_MODELS.md)) |
+| `POST /model/world/encode` · `surprise` · `rollout` · `plan` | world models ([guide](SPEECH_AND_WORLD_MODELS.md)) |
 | `POST /model/shard` · `/model/shard_forward` · `/model/shard_unload` | pipeline-parallel sharding across workers (activations-only on the wire) |
 | `POST /train/load` · `/train/step` · `/train/adapter` | single-worker LoRA fine-tuning (whole train step local on the worker) |
 | `POST /train/diloco/load` · `/train/diloco/round` · `/train/diloco/adapter` | distributed LoRA via DiLoCo (coordinator = parameter server) |

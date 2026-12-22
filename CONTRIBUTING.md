@@ -81,6 +81,23 @@ curl -X POST http://ADMIN:8787/submit \
 When developing locally, point the worker at your local source rather than the
 raw GitHub URL.
 
+## Test first
+
+Write the failing test, make it pass, then tidy. [docs/PLAN.md](docs/PLAN.md) has the definition of done and says which test layer
+a change belongs in. For worker changes:
+
+```bash
+pip install torch torchvision 'transformers<5' cryptography websockets numpy safetensors pytest
+python -m pytest -q tests/unit
+python3 tests/e2e/modal_pool.py
+```
+
+To try real checkpoints on a throwaway local pool (downloads about 0.4 GB):
+
+```bash
+bash scripts/local_pool.sh python3 tests/live/modal_live.py --skip vjepa
+```
+
 ## Adding a new compute task (kernel)
 
 Task types today are row-sharded **matmul** and **vector_add**. The system is

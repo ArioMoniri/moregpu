@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Speech and world models on the native torch worker.** `POST /model/load {task: "stt" | "tts" | "world"}` serves Whisper, VITS /
+  MMS-TTS, V-JEPA 2 and LeWorldModel, with or without download-free push. OpenAI-style `/v1/audio/transcriptions`,
+  `/v1/audio/translations`, `/v1/audio/speech` and `/v1/models`; `/model/world/{encode,surprise,rollout,plan}`; SDK `transcribe`,
+  `speech` and `world`. See [docs/SPEECH_AND_WORLD_MODELS.md](docs/SPEECH_AND_WORLD_MODELS.md).
+- **Replicas.** `replicas: N` holds a model on N workers; requests go to the cheapest one and move to another if a worker dies.
+  An opt-in prefix cache (`MOREGPU_PREFIX_CACHE`) reuses shared prompt prefixes, and routing prefers the worker that has them.
+- **Memory-weighted sharding.** `/model/shard {"placement":"memory"}` splits layers by each worker's free memory.
+- **Kubernetes** manifests, a worker image, pod tests in CI and a self-cleaning AWS GPU test. See [docs/DEPLOY.md](docs/DEPLOY.md).
+- Roadmap, definition of done and testing approach: [docs/PLAN.md](docs/PLAN.md). Lint now runs in CI.
+
 - **Pipeline sharding now works for Llama-family models**, not just GPT-2 — the torch worker's
   `shard_load`/`shard_forward` detect the architecture (GPT-2 `transformer.h` + learned positions vs
   Llama-style `model.layers` + RMSNorm + RoPE) and pipe activations through either. Verified token-for-token
@@ -22,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `MOREGPU_MAX_RESIDENT_MODELS` is one limit across text, speech and world models. Workers now report which models they evicted, so
+  the coordinator no longer routes to a model that is gone.
+- Loading an `id` that already names a different model returns 409 instead of silently replacing it.
 - **WAN robustness** (from a live heterogeneous test — a Colab **T4 (CUDA)** worker + this Mac **MPS** worker on
   one pool over a public tunnel): the torch worker's WebSocket keepalive is now WAN-tolerant (`ping_timeout`
   90s, env-overridable) so a high-latency tunnel no longer drops it; and the Python SDK retries transient

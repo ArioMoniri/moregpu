@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: moregpu-data }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 1Gi } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: moregpu-coordinator }
+spec:
+  selector: { app: moregpu-coordinator }
+  ports: [{ name: https, port: 8787, targetPort: https }]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: moregpu-coordinator }
+spec:
+  replicas: 1 # the control plane is a single process holding pool state in memory
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: moregpu-coordinator } }
+  template:
+    metadata: { labels: { app: moregpu-coordinator } }
+    spec:
+      automountServiceAccountToken: false
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001, seccompProfile: { type: RuntimeDefault } }
+      initContainers:
+        # seed the pool identity once; afterwards the volume's copy wins, because key rotation is written back to it
+        - name: seed
+          image: moregpu-coordinator
+          command: [sh, -c, "[ -f /data/pool.json ] || install -m 600 /secret/pool.json /data/pool.json"]
+          securityContext: &locked { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+          volumeMounts: [{ name: data, mountPath: /data }, { name: pool, mountPath: /secret, readOnly: true }]
+      containers:
+        - name: coordinator
+          image: moregpu-coordinator
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: https, containerPort: 8787 }]
+          env:
+            - { name: MOREGPU_CONFIG, value: /data/pool.json }
+            - { name: MOREGPU_TLS_CERT, value: /secret/tls.crt }
+            - { name: MOREGPU_TLS_KEY, value: /secret/tls.key }
+          readinessProbe: { httpGet: { path: /health, port: https, scheme: HTTPS }, periodSeconds: 3 }
+          livenessProbe: { httpGet: { path: /health, port: https, scheme: HTTPS }, periodSeconds: 20, failureThreshold: 6 }
+          resources: { requests: { cpu: 250m, memory: 512Mi } }
+          securityContext: *locked
+          volumeMounts: [{ name: data, mountPath: /data }, { name: pool, mountPath: /secret, readOnly: true }]
+      volumes:
+        - { name: data, persistentVolumeClaim: { claimName: moregpu-data } }
+        - { name: pool, secret: { secretName: moregpu-pool } }

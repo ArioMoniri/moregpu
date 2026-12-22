@@ -1,0 +1,10 @@
+# One whole NVIDIA GPU per worker pod. Needs the NVIDIA device plugin (GKE, EKS and AKS GPU pools, or the GPU operator).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: moregpu
+resources: [../base]
+patches:
+  - target: { kind: Deployment, name: moregpu-worker }
+    patch: |
+      - { op: replace, path: /spec/template/spec/containers/0/args, value: [] }
+      - { op: add, path: /spec/template/spec/containers/0/resources/limits, value: { nvidia.com/gpu: 1 } }

@@ -180,7 +180,7 @@ TORCH_POOL = ThreadPoolExecutor(max_workers=1)
 # Compute ops that count toward the node's DUTY (the admin slider's ceiling throttles these — a kernel shard,
 # a resident/pipeline forward, a training step). Transfer/control ops (push_*/ping/load/unload/arch) are never
 # throttled (throttling a weight stream would just make loading slower for no benefit).
-_PACED_OPS = {"forward", "generate", "chat", "shard_forward", "inner", "step"}
+_PACED_OPS = {"forward", "generate", "chat", "shard_forward", "inner", "step", "stt", "tts", "world"}
 def _paced(fn, args, ceil_val, pace_it=True):
     """Run a compute op on the TORCH_POOL thread, then, if the duty ceiling < 100%, sleep so the thread is busy
     at most `ceil_val` of the time — a real duty-cycle throttle. Since the pool is single-threaded, sleeping here
@@ -195,6 +195,7 @@ def _paced(fn, args, ceil_val, pace_it=True):
         # this SHARED node isn't starved by fragmentation, then re-raise unchanged. We're on the compute thread,
         # so empty_cache is serialized with all other device work (never races a kernel/generate).
         if "out of memory" in str(e).lower():
+            _PREFIX.clear()  # opt-in convenience memory goes first
             _empty_cache()
         raise
     dt = time.perf_counter() - t0
@@ -204,6 +205,35 @@ def _paced(fn, args, ceil_val, pace_it=True):
             time.sleep(pace)
     return r
 MAX_RESIDENT_MODELS = int(os.environ.get("MOREGPU_MAX_RESIDENT_MODELS", "2"))  # bound VRAM: LRU-evict beyond this
+
+# Speech + world-model runtimes live in modalities.py next to this file. A worker started from a lone copy of
+# worker_torch.py still serves everything else; it just does not advertise those tasks.
+try:
+    import modalities as _modalities
+except ImportError as e:
+    if e.name != "modalities": raise
+    _modalities = None
+MODAL = _modalities.ModalHost(DEV, MAX_RESIDENT_MODELS) if _modalities else None
+
+def _caps() -> list:
+    return (["kernel", "shard", "shardEnds", "resident", "train"] + (list(_modalities.TASKS) if _modalities else [])
+            + (["prefix"] if PREFIX_CACHE else []))
+
+def _free_mem_mb():
+    """Memory this node can still give to model weights, in MB (None when the platform does not say). The coordinator
+    uses it for `placement:"memory"` shard splits."""
+    try:
+        if DEV == "cuda": return torch.cuda.mem_get_info()[0] >> 20
+        if DEV == "mps": return max(0, torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()) >> 20
+        with open("/proc/meminfo") as f:
+            free = next(int(l.split()[1]) >> 10 for l in f if l.startswith("MemAvailable"))
+        for limit, used in (("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current"),):  # a container's own ceiling
+            if os.path.exists(limit):
+                cap = open(limit).read().strip()
+                if cap != "max": free = min(free, max(0, int(cap) - int(open(used).read())) >> 20)
+        return free
+    except Exception:
+        return None
 
 def _empty_cache():
     try:
@@ -468,7 +498,65 @@ MODELS: dict = {}  # model_id -> torch model (eval, frozen)
 MODEL_NAMES: dict = {}  # model_id -> HF name (for the tokenizer in model_chat)
 _TOKS: dict = {}  # model_id -> tokenizer (cached, for text↔text chat)
 
+def _drop_model(mid) -> bool:
+    """Forget a resident model of any kind and everything cached for it."""
+    held = MODELS.pop(mid, None) is not None
+    MODEL_NAMES.pop(mid, None); _TOKS.pop(mid, None); _PREFIX.pop(mid, None)
+    if MODAL: held = MODAL.unload(mid) or held
+    if held: _empty_cache()
+    return held
+
+def _make_room(mid) -> list:
+    """Free the slot `mid` is about to take: drop its previous copy, then evict until the text + speech/world
+    total is under the cap (text models first; least-recently-used within each kind). Returns the evicted ids so the coordinator can stop routing to them."""
+    _drop_model(mid); evicted = []
+    modal = MODAL.models if MODAL else {}
+    while len(MODELS) + len(modal) >= MAX_RESIDENT_MODELS:
+        evicted.append(next(iter(MODELS or modal))); _drop_model(evicted[-1])
+    return evicted
+
+def modal_load(cfg: dict, src=None, local=False) -> dict:
+    if MODAL is None:
+        raise RuntimeError("this worker has no modalities.py next to worker_torch.py — speech/world models are unavailable")
+    evicted = _make_room(cfg.get("id") or cfg["model"])
+    r = MODAL.load(cfg, src=src, local=local)
+    return {**r, "evicted": evicted}
+
+# PREFIX CACHE (opt-in: MOREGPU_PREFIX_CACHE=N keeps the KV of the last N prompts per model). A request that shares a
+# leading run of tokens with a kept prompt (a system prompt, the previous chat turn) skips prefilling that part. The
+# coordinator's router sends a request to the replica most likely to hold its prefix.
+PREFIX_CACHE = max(0, int(os.environ.get("MOREGPU_PREFIX_CACHE", "0")))
+_PREFIX: dict = {}  # model_id -> [(token ids whose KV is held, DynamicCache)], most-recent last
+
+def _prefix_take(mid, ids: list):
+    """Longest cached prefix of `ids` as a DynamicCache this request may extend, and its length. The kept entry is
+    copied, not consumed, so prompts that merely share a system prompt do not evict each other's tails."""
+    import copy
+    best, entry = 0, None
+    for toks, cache in _PREFIX.get(mid, []):
+        n = 0
+        for a, b in zip(toks, ids[:-1]):  # at least one token must still run to produce logits
+            if a != b: break
+            n += 1
+        if n > best: best, entry = n, cache
+    if entry is None: return None, 0
+    c = copy.deepcopy(entry)
+    if c.get_seq_length() > best: c.crop(best - c.get_seq_length())  # negative = drop that many (transformers 4 and 5)
+    return c, best
+
+def _prefix_keep(mid, toks: list, cache) -> None:
+    kept = [e for e in _PREFIX.get(mid, []) if e[0] != toks[:len(e[0])]]  # the new entry supersedes its own prefixes
+    _PREFIX[mid] = (kept + [(toks, cache)])[-PREFIX_CACHE:]
+
+def _prefix_ok(model) -> bool:
+    """Only plain full-attention KV caches can be cut at an arbitrary token (no sliding-window or recurrent state)."""
+    c = model.config
+    if getattr(c, "model_type", "") not in ("gpt2", "llama", "mistral", "qwen2", "qwen3"): return False
+    if getattr(c, "sliding_window", None) and getattr(c, "use_sliding_window", True): return False
+    return set(getattr(c, "layer_types", None) or ["full_attention"]) == {"full_attention"}
+
 def model_load(cfg: dict) -> dict:
+    if cfg.get("task"): return modal_load(cfg)
     from transformers import AutoModelForCausalLM, AutoConfig
     mid = cfg.get("id") or cfg["model"]
     # fp16 has no CPU matmul kernel in torch ("not implemented for 'Half'") — force f32 on CPU workers and
@@ -479,10 +567,7 @@ def model_load(cfg: dict) -> dict:
     # briefly hold one model too many on-device). Two cases: reloading the SAME id must drop its old model first
     # (else the new .to(DEV) transiently doubles that id's residency); otherwise, if at the cap, evict the LRU
     # victim (MODELS is kept most-recent-last).
-    if mid in MODELS:
-        MODELS.pop(mid, None); _empty_cache()
-    elif len(MODELS) >= MAX_RESIDENT_MODELS:
-        MODELS.pop(next(iter(MODELS)), None); _empty_cache()
+    evicted = _make_room(mid)
     model = AutoModelForCausalLM.from_pretrained(cfg["model"], dtype=torch.float16 if fp16_effective else torch.float32).to(DEV).eval()
     MODELS.pop(mid, None); MODELS[mid] = model  # (re)insert as most-recent
     MODEL_NAMES[mid] = cfg["model"]; _TOKS.pop(mid, None)  # remember the HF name for the tokenizer (model_chat)
@@ -490,7 +575,7 @@ def model_load(cfg: dict) -> dict:
     return {"ok": True, "id": mid, "n_layer": getattr(c, "n_layer", getattr(c, "num_hidden_layers", None)),
             "n_params": sum(p.numel() for p in model.parameters()),
             "dtype": "f16" if fp16_effective else "f32", "fp16_requested": fp16_requested,
-            "fp16_effective": fp16_effective, "device": DEV}
+            "fp16_effective": fp16_effective, "device": DEV, "evicted": evicted}
 
 # ---------------------------------------------------------------------------
 # DOWNLOAD-FREE resident load ("weight push"): the WORKER never contacts the HF hub. The coordinator
@@ -579,10 +664,12 @@ def model_push_end(payload: dict) -> dict:
     if st is None:
         raise RuntimeError("push not begun — call push_begin first")
     d = st["dir"]
+    if payload.get("task"):
+        try: return {**modal_load(payload, src=d, local=True), "mode": "download-free", "bytes": st["bytes"], "staging": "ram" if st["ram"] else "disk"}
+        finally: _push_cleanup(mid)
     fp16_requested = bool(payload.get("fp16")); fp16_effective = fp16_requested and DEV != "cpu"
     try:
-        if mid not in MODELS and len(MODELS) >= MAX_RESIDENT_MODELS:
-            MODELS.pop(next(iter(MODELS)), None); _empty_cache()  # evict LRU BEFORE allocating (peak ≤ cap)
+        evicted = _make_room(mid)  # evict BEFORE allocating (peak ≤ cap)
         model = AutoModelForCausalLM.from_pretrained(
             d, dtype=torch.float16 if fp16_effective else torch.float32, local_files_only=True).to(DEV).eval()
         MODELS.pop(mid, None); MODELS[mid] = model  # (re)insert as most-recent
@@ -597,7 +684,7 @@ def model_push_end(payload: dict) -> dict:
                 "n_layer": getattr(c, "n_layer", getattr(c, "num_hidden_layers", None)),
                 "n_params": sum(p.numel() for p in model.parameters()),
                 "dtype": "f16" if fp16_effective else "f32", "fp16_requested": fp16_requested,
-                "fp16_effective": fp16_effective, "bytes": st["bytes"],
+                "fp16_effective": fp16_effective, "bytes": st["bytes"], "evicted": evicted,
                 "staging": "ram" if st["ram"] else "disk", "tokenizer": _TOKS.get(mid) is not None}
     finally:
         _push_cleanup(mid)  # weights are resident on-device now — drop the staged copy (RAM or disk)
@@ -638,13 +725,20 @@ def model_generate(payload: dict) -> dict:
     eos = getattr(model.config, "eos_token_id", None)
     if eos is not None:
         kw["pad_token_id"] = eos[0] if isinstance(eos, (list, tuple)) else eos
-    t0 = time.perf_counter()
+    t0 = time.perf_counter(); reused = 0
+    if PREFIX_CACHE and _prefix_ok(model):
+        from transformers import DynamicCache
+        cache, reused = _prefix_take(mid, payload["input_ids"])
+        kw["past_key_values"] = cache if cache is not None else DynamicCache()
     with torch.no_grad():
         out = model.generate(ids, **kw)
+    if "past_key_values" in kw:
+        c = kw["past_key_values"]
+        _prefix_keep(mid, out[0, :c.get_seq_length()].tolist(), c)
     if DEV == "mps": torch.mps.synchronize()
     elif DEV == "cuda": torch.cuda.synchronize()
     new = out[0, ids.shape[1]:].tolist()
-    return {"ok": True, "tokens": new, "n": len(new), "ms": (time.perf_counter() - t0) * 1000}
+    return {"ok": True, "tokens": new, "n": len(new), "prefix_reused": reused, "ms": (time.perf_counter() - t0) * 1000}
 
 # ---------------------------------------------------------------------------
 # PIPELINE-PARALLEL model SHARDING (two families: GPT-2 and Llama-style — the latter
@@ -1300,7 +1394,10 @@ def model_dispatch(op: str, payload: dict) -> dict:
     if op == "generate": return model_generate(payload)
     if op == "chat": return model_chat(payload)
     if op == "arch": return model_arch(payload)
-    if op == "unload": _push_cleanup(payload.get("id")); MODELS.pop(payload.get("id"), None); MODEL_NAMES.pop(payload.get("id"), None); _TOKS.pop(payload.get("id"), None); _empty_cache(); return {"ok": True}
+    if op in ("stt", "tts", "world"):
+        if MODAL is None: raise RuntimeError("speech/world models are unavailable on this worker")
+        return MODAL.dispatch(payload["op"] if op == "world" else op, payload)
+    if op == "unload": _push_cleanup(payload.get("id")); _drop_model(payload.get("id")); return {"ok": True}
     if op == "shard_load": return shard_load(payload)
     if op == "shard_forward": return shard_forward(payload)
     if op == "shard_reset": return shard_reset(payload)
@@ -1723,7 +1820,8 @@ async def run():
                     else:
                         print("[torch-worker] coordinator TLS cert is CA-trusted (system roots) — connected without a pin. "
                               "For a SELF-SIGNED coordinator, set MOREGPU_PIN from its join banner to fingerprint-pin it.")
-                node = {"id": NAME, "backend": NODE_BACKEND, "label": BACKEND, "os": platform.system().lower()}
+                node = {"id": NAME, "backend": NODE_BACKEND, "label": BACKEND, "os": platform.system().lower(),
+                        "caps": _caps(), "memMB": _free_mem_mb()}
                 if PEER_TRANSPORT and _PEER_URL:  # advertise the peer endpoint so the coordinator can wire a direct ring
                     node["peer"] = {"url": _PEER_URL, "candidates": _PEER_CANDIDATES, "pub": PUBKEY_B64}
                 await ws.send(json.dumps({"t": "register", "joinToken": A.token, "pubkey": PUBKEY_B64, "node": node}))
@@ -1787,7 +1885,7 @@ async def run():
                         await asyncio.sleep(4)
                         try:
                             await ws_send({"t": "heartbeat", "id": NAME, "load1": 0, "cores": os.cpu_count() or 4,
-                                           "util": 0.0, "duty": 0.0 if paused else ceil, "ceil": ceil,
+                                           "util": 0.0, "duty": 0.0 if paused else ceil, "ceil": ceil, "memMB": _free_mem_mb(),
                                            "paused": paused, "pausedReason": pause_reason, "schedule": "always"})
                         except Exception:
                             return
@@ -1823,7 +1921,7 @@ async def run():
                                 # Awaiting serializes the reset AFTER any in-flight compute; heartbeats run on their
                                 # own task, so the connection stays live meanwhile.
                                 def _reset_session():
-                                    resident.clear(); MODELS.clear(); SHARDS.clear(); SHARD_TOKS.clear(); SHARD_KV.clear()
+                                    resident.clear(); MODELS.clear(); _PREFIX.clear(); MODAL and MODAL.models.clear(); SHARDS.clear(); SHARD_TOKS.clear(); SHARD_KV.clear()
                                     MOE_BB.clear(); MOE_EXPERTS.clear(); TRAIN.update(model=None, opt=None, step=0, trainable={})
                                     RING.clear(); MOE_WIRE.clear(); MOE_PEER.clear()  # a fresh coordinator session re-wires the ring/mesh after (re)load
                                     _empty_cache()
