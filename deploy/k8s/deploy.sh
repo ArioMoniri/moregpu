@@ -37,11 +37,15 @@ kubectl -n "$NS" rollout status deploy/moregpu-worker --timeout=600s
 secret() { kubectl -n "$NS" get secret moregpu-pool -o "jsonpath={.data.$1}" | base64 -d; }
 secret 'tls\.crt' >"$TMP/ca.crt"
 export MOREGPU_BASE="https://127.0.0.1:$PORT" SSL_CERT_FILE="$TMP/ca.crt" MOREGPU_ADMIN_TOKEN; MOREGPU_ADMIN_TOKEN="$(secret admin-token)"
-kubectl -n "$NS" port-forward svc/moregpu-coordinator "$PORT:8787" >/dev/null & PF=$!
+kubectl -n "$NS" port-forward svc/moregpu-coordinator "$PORT:8787" >"$TMP/port-forward.log" 2>&1 & PF=$!
 WANT="$(kubectl -n "$NS" get deploy moregpu-worker -o 'jsonpath={.spec.replicas}')"
 fleet() { curl -sf --cacert "$TMP/ca.crt" "$MOREGPU_BASE/health" | python3 -c 'import json,sys;print(json.load(sys.stdin)["fleet"])' 2>/dev/null || echo 0; }
 for _ in $(seq 90); do [ "$(fleet)" -ge "$WANT" ] && break; sleep 1; done
 [ "$(fleet)" -ge "$WANT" ] || { echo "only $(fleet) of $WANT workers joined" >&2; kubectl -n "$NS" logs -l app=moregpu-worker --tail=30 >&2; exit 1; }
 cd ../..; rc=0; "$@" || rc=$?
-[ "$rc" = 0 ] || kubectl -n "$NS" logs -l 'app in (moregpu-worker,moregpu-coordinator)' --tail=40 --prefix >&2
+if [ "$rc" != 0 ]; then
+  # only event lines from the coordinator: its start-up banner prints the pool's tokens
+  { kubectl -n "$NS" logs deploy/moregpu-coordinator -c coordinator --tail=200 | grep -a '\[coord:' | tail -n 40
+    kubectl -n "$NS" logs -l app=moregpu-worker --tail=20 --prefix; } >&2 || true
+fi
 exit "$rc"
