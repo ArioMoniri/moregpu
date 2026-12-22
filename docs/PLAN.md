@@ -12,7 +12,7 @@ models and deployment.
 | | Separate pools for encoding, prefill and decode | Later; pays off only on fast links |
 | | Replay recorded traffic to tune a live deployment | Later |
 | [exo](https://github.com/exo-explore/exo/releases) | Pool unlike machines | **Done**: opt-in memory-weighted layer split |
-| | Continuous batching | Next |
+| | Continuous batching | Request batching **done**; joining a running batch is next |
 | | Prefer machines that already have the model | **Done** for replicas |
 | [V-JEPA 2 / 2.1](https://github.com/facebookresearch/vjepa2) | Video world model | **Done** for V-JEPA 2 encoders; 2.1 and 2-AC next |
 | [LeWorldModel](https://github.com/lucas-maes/le-wm) | Small action-conditioned JEPA (18M parameters), plans on one device | **Done** |
@@ -23,13 +23,15 @@ any time. Ideas that assume a datacentre fabric rank lower for that reason.
 ## Roadmap
 
 **Now (this change).** STT, TTS and world-model serving; OpenAI-style audio endpoints; replicas with failover; prefix-aware
-routing; memory-weighted sharding; Kubernetes manifests; pods tested in CI; a self-cleaning AWS GPU test.
+routing; memory-weighted sharding; tensor programs; any Transformers model; request batching; Kubernetes manifests; pods tested in CI; a self-cleaning AWS GPU test.
 
 **Next.**
 
 | Item | Done when |
 |---|---|
-| Continuous batching of text requests on a worker | 8 concurrent requests give ≥ 3× the tokens/s of one, output identical to serial |
+| Continuous batching: let a new request join a batch that is already decoding (today it waits for the next one) | 8 concurrent requests give ≥ 3× the tokens/s of one, output identical to serial |
+| Tensor programs that keep results on the worker between calls | a second program reuses an uploaded matrix without sending it again |
+| Tensor programs split over several workers | a batched program over 2 workers gives ≥ 1.6× the throughput of one |
 | Streaming speech: partial transcripts, chunked audio out | first partial < 500 ms on a T4; the final text equals the non-streaming text |
 | V-JEPA 2-AC and V-JEPA 2.1 | rollout matches the reference repository to 1e-4 |
 | A commercially usable TTS model ([Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) is Apache-2.0) | round-trip word error rate ≤ 10 % |
@@ -60,6 +62,7 @@ Write the failing test first, make it pass, then tidy.
 | Layer | Where | Runs |
 |---|---|---|
 | Pure logic (routing, placement) | `tests/unit/*.test.ts` | every PR, under a second |
+| Every tensor operation on PyTorch's own samples | `tests/op_sweep.py` | every PR on CPU; on CUDA in the GPU test |
 | Worker logic, tiny random models vs. transformers | `tests/unit/test_*.py` | every PR, transformers 4 and 5 |
 | Real pool on loopback | `tests/e2e`, `tests/fault`, `tests/security`, `tests/scale` | every PR |
 | Pods with real checkpoints, a pod killed mid-service | `scripts/pod_tests.sh` in kind | every PR |

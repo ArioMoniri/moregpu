@@ -67,11 +67,15 @@ jobs:
       - name: Install worker deps (CPU torch — no models downloaded)
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install cryptography websockets numpy safetensors pytest 'transformers${{ matrix.transformers }}'
+          pip install cryptography websockets numpy safetensors pytest expecttest hypothesis scipy sentencepiece protobuf 'transformers${{ matrix.transformers }}'
       - name: Unit tests — audio, Whisper, VITS, V-JEPA 2, LeWM, prefix cache, residency
         run: python -m pytest -q tests/unit
       - name: Pool test — modalities, replicas, prefix routing, failover, eviction
         run: python3 tests/e2e/modal_pool.py
+      - name: Tensor operations — every one we offer, on PyTorch's own samples
+        run: python3 tests/op_sweep.py cpu
+      - name: Pool test — tensor programs, any Transformers model, embeddings, batching
+        run: python3 tests/e2e/wide_pool.py
 
   pods:
     name: Kubernetes pods (kind, CPU, real checkpoints)
@@ -89,7 +93,7 @@ jobs:
         run: |
           kind create cluster --wait 120s
           kind load docker-image moregpu-coordinator moregpu-worker
-      - name: Deploy the pods and test them (speech, LeWM planning, pod failover)
+      - name: Deploy the pods and test them (speech, LeWM planning, classifiers, detection, embeddings, tensors, failover under load)
         run: |
           pip install numpy
           kubectl kustomize deploy/k8s/gpu >/dev/null && kubectl kustomize deploy/k8s/gpu-shared >/dev/null
@@ -126,7 +130,7 @@ jobs:
           pip install cryptography websockets numpy 'transformers>=4.44,<5' safetensors
 
       - name: Compile-check native code
-        run: python -m py_compile apps/worker/worker_torch.py apps/worker/modalities.py examples/*.py clients/python/moregpu/__init__.py
+        run: python -m py_compile apps/worker/worker_torch.py apps/worker/modalities.py apps/worker/tensor_ops.py examples/*.py clients/python/moregpu/__init__.py
 
       - name: Torch worker smoke (coordinator + CPU torch worker + verified kernels)
         run: bash scripts/smoke_torch.sh

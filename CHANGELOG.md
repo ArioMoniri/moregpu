@@ -13,6 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   MMS-TTS, V-JEPA 2 and LeWorldModel, with or without download-free push. OpenAI-style `/v1/audio/transcriptions`,
   `/v1/audio/translations`, `/v1/audio/speech` and `/v1/models`; `/model/world/{encode,surprise,rollout,plan}`; SDK `transcribe`,
   `speech` and `world`. See [docs/SPEECH_AND_WORLD_MODELS.md](docs/SPEECH_AND_WORLD_MODELS.md).
+- **Any Transformers model.** `task: "infer"` loads whatever architecture the checkpoint names, as long as Transformers ships it:
+  classifiers, embeddings, translation, detection, depth, image+text, proteins. `POST /model/infer`, OpenAI-style `/v1/embeddings`,
+  SDK `infer`. Code from the hub never runs.
+- **Tensor programs.** `POST /tensor` and SDK `pool.torch()` run a graph of PyTorch operations (nearly 500, 12 dtypes, gradients) on a
+  worker in one round trip. See [docs/TENSORS_AND_MODELS.md](docs/TENSORS_AND_MODELS.md).
+- **Request batching** (`MOREGPU_BATCH=N`, off by default): text requests that arrive while a worker is busy are decoded together.
+- `dtype: "bf16"` for `/model/load`. The GPU worker exits, so that it is restarted, when CUDA loses its context.
 - **Replicas.** `replicas: N` holds a model on N workers; requests go to the cheapest one and move to another if a worker dies.
   An opt-in prefix cache (`MOREGPU_PREFIX_CACHE`) reuses shared prompt prefixes, and routing prefers the worker that has them.
 - **Memory-weighted sharding.** `/model/shard {"placement":"memory"}` splits layers by each worker's free memory.
@@ -32,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Sharding moves only a worker's own layers to its GPU. It used to move the whole model first, so a model too big for one GPU could
+  not be sharded without `push`.
 - `MOREGPU_MAX_RESIDENT_MODELS` is one limit across text, speech and world models. Workers now report which models they evicted, so
   the coordinator no longer routes to a model that is gone.
 - Loading an `id` that already names a different model returns 409 instead of silently replacing it.

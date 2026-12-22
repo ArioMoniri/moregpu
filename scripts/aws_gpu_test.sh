@@ -11,12 +11,13 @@
 #   2. the machine powers itself off after MAX_MINUTES (default 60), and power-off means terminate;
 #   3. `cleanup` finds leftovers by tag.
 # Env: AWS_REGION (us-east-2), INSTANCE_TYPES ("g4dn.xlarge g5.xlarge g6.xlarge"), MAX_MINUTES,
+#      REPLICAS (worker pods, 2), VOLUME_GB (120), WIDE (options for wide_live.py, "--large" for a 24+ GB GPU), CLIENTS (16),
 #      EXTRA_TAGS ("Key=Value Key=Value") for accounts whose policy requires certain tags,
 #      TEST_ARGS (options for modal_live.py), REPO_URL.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export AWS_REGION="${AWS_REGION:-us-east-2}" AWS_PAGER=""; export AWS_DEFAULT_REGION="$AWS_REGION"
-MAX_MINUTES="${MAX_MINUTES:-60}"; TYPES="${INSTANCE_TYPES:-g4dn.xlarge g5.xlarge g6.xlarge}"
+VOLUME_GB="${VOLUME_GB:-120}"; MAX_MINUTES="${MAX_MINUTES:-60}"; TYPES="${INSTANCE_TYPES:-g4dn.xlarge g5.xlarge g6.xlarge}"
 REPO_URL="${REPO_URL:-https://github.com/ArioMoniri/moregpu.git}"
 APP_TAG="moregpu-gpu-test"                       # every resource carries App=$APP_TAG; cleanup trusts only this tag
 FILTER="Name=tag:App,Values=$APP_TAG"
@@ -99,10 +100,13 @@ export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 until kubectl get runtimeclass nvidia; do sleep 2; done
 python3 -c 'import numpy' || apt-get install -y python3-numpy
 say "PODS deploying"
+export REPLICAS=${REPLICAS:-2} CLIENTS=${CLIENTS:-16} WIDE="${WIDE:-}" OP_SWEEP=cuda
+(while sleep 2; do nvidia-smi --query-gpu=memory.used,utilization.gpu --format=csv,noheader,nounits; done >/tmp/smi) &
 set +e
 bash deploy/k8s/deploy.sh gpu-shared bash scripts/pod_tests.sh ${TEST_ARGS:-} 2>&1 | tee /tmp/out; rc=\${PIPESTATUS[0]}
 kubectl -n moregpu get pods -o wide | while read -r l; do say "POD \$l"; done
-grep -aE '^(==|  \[|\[PASS|\[FAIL|REPORT|RESULT|only )' /tmp/out | cut -c1-900 | while IFS= read -r l; do say "\$l"; done
+grep -aE '^(==|  \[|\[PASS|\[FAIL|REPORT|RESULT|only |  differs)' /tmp/out | cut -c1-900 | while IFS= read -r l; do say "\$l"; done
+say "GPU peak \$(sort -n /tmp/smi | tail -1 | cut -d, -f1) MiB in use, busy in \$(awk -F, '\$2>0{b++} END{printf "%d%%", 100*b/NR}' /tmp/smi) of samples"
 [ \$rc = 0 ] || tail -n 40 /tmp/out | cut -c1-300 | while IFS= read -r l; do say "LOG \$l"; done
 exit \$rc
 UD
@@ -146,7 +150,7 @@ run() {
       if iid="$(user_data "$sha" | aws ec2 run-instances --image-id "$ami" --instance-type "$type" --count 1 \
         --network-interfaces "DeviceIndex=0,SubnetId=$subnet,Groups=$sg,AssociatePublicIpAddress=true" \
         --instance-initiated-shutdown-behavior terminate --metadata-options HttpTokens=required,HttpPutResponseHopLimit=1 \
-        --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=120,VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}' \
+        --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize='"$VOLUME_GB"',VolumeType=gp3,Encrypted=true,DeleteOnTermination=true}' \
         --tag-specifications "ResourceType=instance,Tags=[$TAGS]" "ResourceType=volume,Tags=[$TAGS]" "ResourceType=network-interface,Tags=[$TAGS]" \
         --user-data file:///dev/stdin --query 'Instances[0].InstanceId' --output text 2>/tmp/mg-aws-err.$$)"; then break 2; fi
       err="$(tr '\n' ' ' </tmp/mg-aws-err.$$)"; rm -f /tmp/mg-aws-err.$$; iid=""

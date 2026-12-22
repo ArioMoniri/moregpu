@@ -11,11 +11,11 @@ LABEL org.opencontainers.image.licenses="Apache-2.0"
 ARG TORCH_INDEX=https://pypi.org/simple
 RUN pip install --no-cache-dir torch torchvision --index-url "$TORCH_INDEX"
 # transformers <5 for the same reason as CI: MoE expert parallelism needs the 4.x expert layout
-RUN pip install --no-cache-dir 'transformers>=4.53,<5' cryptography websockets numpy safetensors
+RUN pip install --no-cache-dir 'transformers>=4.53,<5' cryptography websockets numpy safetensors sentencepiece protobuf timm
 # Python as process 1 ignores SIGTERM; tini passes it on, so a stopping pod leaves the pool at once
 RUN apt-get update && apt-get install -y --no-install-recommends tini && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY apps/worker/worker_torch.py apps/worker/modalities.py ./
+COPY apps/worker/worker_torch.py apps/worker/modalities.py apps/worker/tensor_ops.py ./
 RUN useradd --create-home --uid 10001 worker
 USER worker
 ENV HF_HOME=/home/worker/.cache/huggingface PYTHONUNBUFFERED=1

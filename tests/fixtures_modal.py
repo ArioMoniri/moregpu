@@ -97,3 +97,42 @@ def tiny_lewm(root):
     _dump(os.path.join(d, "config.json"), LEWM_CONFIG)
     torch.save(m.state_dict(), os.path.join(d, "weights.pt"))
     return "tiny-lewm"
+
+
+WORDS = "[PAD] [UNK] [CLS] [SEP] [MASK] the cat sat on a mat dog ran far red blue square circle . ,".split()
+
+
+def tiny_bert(root, head="BertForSequenceClassification", name="tiny-bert"):
+    import torch, transformers
+    d = os.path.join(root, name); os.makedirs(d)
+    open(os.path.join(d, "vocab.txt"), "w").write("\n".join(WORDS))
+    transformers.BertTokenizer(os.path.join(d, "vocab.txt")).save_pretrained(d)
+    torch.manual_seed(0)
+    c = transformers.BertConfig(vocab_size=len(WORDS), hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=64,
+                                max_position_embeddings=32, id2label={0: "bad", 1: "good"}, label2id={"bad": 0, "good": 1})
+    getattr(transformers, head)(c).save_pretrained(d, safe_serialization=True)
+    return name
+
+
+def tiny_vit(root):
+    import torch
+    from transformers import ViTConfig, ViTForImageClassification, ViTImageProcessor
+    d = os.path.join(root, "tiny-vit"); torch.manual_seed(0)
+    ViTForImageClassification(ViTConfig(hidden_size=32, num_hidden_layers=2, num_attention_heads=2, intermediate_size=64, image_size=32,
+                                        patch_size=8, num_labels=3)).save_pretrained(d, safe_serialization=True)
+    ViTImageProcessor(size={"height": 32, "width": 32}).save_pretrained(d)
+    return "tiny-vit"
+
+
+def tiny_bart(root):
+    """Encoder-decoder text generation."""
+    import torch, transformers
+    d = os.path.join(root, "tiny-bart"); os.makedirs(d)
+    open(os.path.join(d, "vocab.txt"), "w").write("\n".join(WORDS))
+    transformers.BertTokenizer(os.path.join(d, "vocab.txt")).save_pretrained(d)
+    torch.manual_seed(0)
+    transformers.BartForConditionalGeneration(transformers.BartConfig(
+        vocab_size=len(WORDS), d_model=32, encoder_layers=1, decoder_layers=1, encoder_attention_heads=2, decoder_attention_heads=2,
+        encoder_ffn_dim=32, decoder_ffn_dim=32, max_position_embeddings=64, pad_token_id=0, bos_token_id=2, eos_token_id=3,
+        decoder_start_token_id=2, forced_eos_token_id=3)).save_pretrained(d, safe_serialization=True)
+    return "tiny-bart"

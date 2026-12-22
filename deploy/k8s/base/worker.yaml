@@ -20,6 +20,7 @@ spec:
             - { name: MOREGPU_TOKEN, valueFrom: { secretKeyRef: { name: moregpu-pool, key: join-token } } }
             - { name: MOREGPU_PIN, valueFrom: { secretKeyRef: { name: moregpu-pool, key: pin } } }
             - { name: MOREGPU_PREFIX_CACHE, value: "4" }
+            - { name: MOREGPU_BATCH, value: "16" }
           resources: { requests: { cpu: 500m, memory: 2Gi } }
           securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
           volumeMounts: [{ name: cache, mountPath: /home/worker/.cache }]

@@ -5,19 +5,22 @@ a result dict, so it can be tested without a pool. Audio travels as WAV, video a
 
   stt    any transformers speech-seq2seq (Whisper, Moonshine) or CTC (wav2vec2) checkpoint
   tts    the VITS family (MMS-TTS, VITS-LJS)
+  infer  any other Transformers architecture: classifiers, embeddings, translation, vision, detection, image+text…
   world  V-JEPA 2: encode, surprise.  LeWorldModel (action-conditioned JEPA): encode, surprise, rollout, plan
 """
 from __future__ import annotations
-import base64, contextlib, json, math, os, struct, time
+import base64, contextlib, io, json, math, os, struct, time
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-TASKS = ("stt", "tts", "world")
+TASKS = ("stt", "tts", "world", "infer")
 MAX_AUDIO_S = float(os.environ.get("MOREGPU_MAX_AUDIO_S", "3600"))
 MAX_TTS_CHARS = int(os.environ.get("MOREGPU_MAX_TTS_CHARS", "4096"))
+MAX_INFER_ITEMS = int(os.environ.get("MOREGPU_MAX_INFER_ITEMS", "256"))
+MAX_IMAGE_PIXELS = int(os.environ.get("MOREGPU_MAX_IMAGE_PIXELS", str(50_000_000)))
 MAX_VIDEO_BYTES = int(os.environ.get("MOREGPU_MAX_VIDEO_BYTES", str(256 << 20)))
 MAX_PLAN_STEPS = int(os.environ.get("MOREGPU_MAX_PLAN_STEPS", "2000000"))  # samples * horizon * iterations
 IMAGENET_MEAN, IMAGENET_STD = (0.485, 0.456, 0.406), (0.229, 0.224, 0.225)
@@ -271,14 +274,19 @@ class ModalHost:
         self.unload(mid)
         evicted = []
         while len(self.models) >= self.max_models: evicted.append(next(iter(self.models))); self.unload(evicted[-1])
-        fp16 = bool(cfg.get("fp16")) and self.dev != "cpu"
-        entry = {"task": task, **getattr(self, f"_load_{task}")(src, conf, local, torch.float16 if fp16 else torch.float32)}
+        if task == "infer" and cfg.get("arch"): conf = {**conf, "architectures": [cfg["arch"]]}
+        entry = {"task": task, **getattr(self, f"_load_{task}")(src, conf, local, self._dtype(cfg))}
         entry["model"].to(self.dev).eval().requires_grad_(False)
         self.models[mid] = entry
         return {"ok": True, "id": mid, "task": task, "family": entry["family"], "device": self.dev, "ops": entry["ops"],
                 "n_params": sum(p.numel() for p in entry["model"].parameters()),
-                "dtype": "f16" if fp16 and entry["family"] not in ("lewm", "vits") else "f32", "evicted": evicted,
+                "dtype": {torch.float16: "f16", torch.bfloat16: "bf16"}.get(next((p.dtype for p in entry["model"].parameters() if p.is_floating_point()), None), "f32"), "evicted": evicted,
                 **entry.get("info", {})}
+
+    def _dtype(self, cfg) -> torch.dtype:
+        want = str(cfg.get("dtype") or ("f16" if cfg.get("fp16") else "f32"))
+        if want not in ("f32", "f16", "bf16"): raise ValueError(f"dtype {want!r} is not one of f32, f16, bf16")
+        return torch.float32 if self.dev == "cpu" else {"f32": torch.float32, "f16": torch.float16, "bf16": torch.bfloat16}[want]
 
     @staticmethod
     def _file(src, name, local):
@@ -312,6 +320,26 @@ class ModalHost:
         return {"family": "vits", "model": model, "tok": AutoTokenizer.from_pretrained(src, local_files_only=local), "sr": sr,
                 "ops": ["tts"], "info": {"sample_rate": sr}}
 
+    def _load_infer(self, src, conf, local, dtype):
+        """The architecture the checkpoint names, as long as Transformers itself ships it: code from the hub never runs."""
+        import transformers
+        arch = str((conf.get("architectures") or [""])[0])
+        cls = getattr(transformers, arch, None) if arch.isidentifier() else None
+        if not (isinstance(cls, type) and issubclass(cls, transformers.PreTrainedModel)):
+            raise ValueError(f"architecture {arch!r} is not part of transformers {transformers.__version__}" + ("" if arch else " (config.json names none; pass {arch})"))
+        model = cls.from_pretrained(src, dtype=dtype, local_files_only=local)
+        proc = tok = None
+        for kind in ("AutoProcessor", "AutoTokenizer", "AutoImageProcessor", "AutoFeatureExtractor"):
+            try: p = getattr(transformers, kind).from_pretrained(src, local_files_only=local)
+            except Exception: continue  # not every model has every kind (some have none: tensors in, tensors out)
+            if proc is None: proc = p
+            if tok is None: tok = getattr(p, "tokenizer", None) or (p if isinstance(p, transformers.PreTrainedTokenizerBase) else None)
+            if tok is not None: break
+        if tok is not None and tok.pad_token is None and tok.eos_token is not None: tok.pad_token = tok.eos_token
+        return {"family": conf.get("model_type"), "model": model, "proc": proc, "tok": tok, "ops": ["infer"],
+                "info": {"arch": arch, "processor": type(proc).__name__ if proc is not None else None,
+                         "generates": bool(getattr(model, "can_generate", lambda: False)())}}
+
     def _load_world(self, src, conf, local, dtype):
         if str(conf.get("_target_", "")).endswith(".LeWM"):
             model = LeWM(conf)
@@ -330,7 +358,7 @@ class ModalHost:
     def dispatch(self, op: str, p: dict) -> dict:
         mid = p.get("id"); m = self.models.get(mid)
         if m is None: raise RuntimeError(f"model {mid} not loaded — POST /model/load with a task first")
-        if op not in ("stt", "tts", "encode", "surprise", "rollout", "plan"): raise ValueError(f"unknown op {op}")
+        if op not in ("stt", "tts", "infer", "encode", "surprise", "rollout", "plan"): raise ValueError(f"unknown op {op}")
         if op not in m["ops"]:
             need = " (it needs an action-conditioned model such as LeWM)" if op in ("rollout", "plan") else ""
             raise ValueError(f"{mid} is a {m['task']}/{m['family']} model and cannot run {op}{need}; it supports {', '.join(m['ops'])}")
@@ -384,6 +412,117 @@ class ModalHost:
             with self._seeded(int(p.get("seed") or 0)): wav = model(**enc).waveform[0].float().cpu().numpy()
         finally: model.speaking_rate = base
         return {"audio": base64.b64encode(encode_wav(wav, m["sr"])).decode(), "format": "wav", "sample_rate": m["sr"], "duration_s": len(wav) / m["sr"]}
+
+    # -- any Transformers model
+    @staticmethod
+    def _images(items) -> list:
+        """Each item is {data: base64 PNG/JPEG/…} or {frames: base64 uint8 RGB, shape: [H,W,3]} → PIL images."""
+        from PIL import Image
+        out = []
+        for d in items if isinstance(items, list) else [items]:
+            try:
+                raw = base64.b64decode(d["data"] if "data" in d else d["frames"], validate=True)
+                if "data" in d:
+                    im = Image.open(io.BytesIO(raw))
+                    if im.width * im.height > MAX_IMAGE_PIXELS: raise ValueError(f"image is over the {MAX_IMAGE_PIXELS}-pixel cap (MOREGPU_MAX_IMAGE_PIXELS)")
+                    out.append(im.convert("RGB"))
+                else:
+                    h, w, c = d["shape"]
+                    if c != 3 or h * w > MAX_IMAGE_PIXELS: raise ValueError("raw images need shape [H,W,3] under the pixel cap")
+                    out.append(Image.fromarray(np.frombuffer(raw, "u1").reshape(h, w, 3)))
+            except (KeyError, TypeError, OSError, Image.DecompressionBombError) as e: raise ValueError(f"unreadable image ({type(e).__name__}: {e})")
+        return out
+
+    def _infer(self, m, p):
+        """Prepare text / images / audio / raw tensors with the model's own processor, run it, return tensors or text."""
+        import inspect, tensor_ops
+        model, proc, tok = m["model"], m["proc"], m["tok"]; dtype = next((x.dtype for x in model.parameters() if x.is_floating_point()), torch.float32)
+        listed = lambda v: v if isinstance(v, list) else [v]
+        text, pair, kw = p.get("text"), p.get("text_pair"), {}
+        if text is not None:
+            if not all(isinstance(t, str) for t in listed(text)): raise ValueError("text must be a string or a list of strings")
+            if len(listed(text)) > MAX_INFER_ITEMS: raise ValueError(f"at most {MAX_INFER_ITEMS} items per request (MOREGPU_MAX_INFER_ITEMS)")
+            kw["text"] = listed(text)
+        if p.get("images") is not None:
+            if len(listed(p["images"])) > MAX_INFER_ITEMS: raise ValueError(f"at most {MAX_INFER_ITEMS} items per request (MOREGPU_MAX_INFER_ITEMS)")
+            kw["images"] = self._images(p["images"])
+        if p.get("audio") is not None:
+            x, sr = decode_wav(base64.b64decode(p["audio"], validate=True)); fe = getattr(proc, "feature_extractor", proc)
+            want = int(getattr(fe, "sampling_rate", sr))
+            if len(x) / sr > MAX_AUDIO_S: raise ValueError("audio is over MOREGPU_MAX_AUDIO_S")
+            enc = dict(fe(resample(x, sr, want), sampling_rate=want, return_tensors="pt"))
+        else: enc = {}
+        sizes = [im.size[::-1] for im in kw.get("images", [])]; generate = p.get("generate")
+        if kw:
+            if proc is None: raise ValueError("this checkpoint has no processor or tokenizer; send `tensors`")
+            if tok is not None: tok.padding_side = "left" if generate and not model.config.is_encoder_decoder else "right"
+            if generate and "text" in kw and getattr(proc, "chat_template", None) and not p.get("raw_prompt"):
+                imgs = kw.get("images", [])
+                if imgs and len(kw["text"]) != 1: raise ValueError("a chat model takes one text per request when images are given")
+                say = lambda t: [{"role": "user", "content": [*({"type": "image"} for _ in imgs), {"type": "text", "text": t}] if tok is not proc else t}]
+                kw["text"] = [proc.apply_chat_template(say(t), add_generation_prompt=True, tokenize=False) for t in kw["text"]]
+            if tok is not None and "images" not in kw:
+                limit = min(int(getattr(tok, "model_max_length", None) or 1 << 30), int(getattr(model.config, "max_position_embeddings", None) or 1 << 30))
+                enc.update(tok(kw["text"], *([listed(pair)] if pair is not None else []), return_tensors="pt", padding=len(kw["text"]) > 1))
+                if enc["input_ids"].shape[1] > limit: raise ValueError(f"text is {enc['input_ids'].shape[1]} tokens; this model takes {limit}")
+            else: enc.update(proc(**kw, return_tensors="pt", **({"padding": True} if "text" in kw else {})))
+        for k, d in (p.get("tensors") or {}).items(): enc[k] = tensor_ops.decode(d)
+        if not enc: raise ValueError("infer needs text, images, audio or tensors")
+        known = inspect.signature(model.forward).parameters
+        if not any(v.kind == v.VAR_KEYWORD for v in known.values()) and not generate: enc = {k: v for k, v in enc.items() if k in known}
+        if "token_type_ids" in enc and "token_type_ids" not in known: del enc["token_type_ids"]  # tokenizers add it; generate() refuses it
+        try: vocab = getattr(model.get_input_embeddings(), "num_embeddings", None)
+        except (NotImplementedError, AttributeError): vocab = None
+        for k in ("input_ids", "decoder_input_ids"):  # an id outside the table aborts the whole CUDA context
+            if torch.is_tensor(enc.get(k)) and vocab and enc[k].numel() and not 0 <= int(enc[k].min()) <= int(enc[k].max()) < vocab: raise ValueError(f"{k} must be in [0,{vocab})")
+        enc = {k: v.to(self.dev, dtype if v.is_floating_point() else None) if torch.is_tensor(v) else v for k, v in enc.items()}
+        if generate:
+            g = generate if isinstance(generate, dict) else {}
+            if bad := g.keys() - {"max_new_tokens", "num_beams", "do_sample", "temperature", "top_p", "top_k", "seed", "forced_bos_token"}: raise ValueError(f"unknown generate options: {', '.join(sorted(bad))}")
+            if not getattr(model, "can_generate", lambda: False)(): raise ValueError(f"{type(model).__name__} does not generate text")
+            g = dict(g); seed = int(g.pop("seed", 0)); g["max_new_tokens"] = max(1, min(int(g.get("max_new_tokens", 64)), 1024)); g["num_beams"] = max(1, min(int(g.get("num_beams", 1)), 16)); g.setdefault("do_sample", False)
+            if (lang := g.pop("forced_bos_token", None)) is not None: g["forced_bos_token_id"] = tok.convert_tokens_to_ids(lang)
+            with self._seeded(seed): ids = model.generate(**enc, **g)
+            if not model.config.is_encoder_decoder and "input_ids" in enc: ids = ids[:, enc["input_ids"].shape[1]:]
+            return {"tokens": ids.tolist(), **({"text": [t.strip() for t in tok.batch_decode(ids, skip_special_tokens=True)]} if tok is not None else {})}
+        out = model(**enc); fields = dict(out.items()) if hasattr(out, "items") else {f"output_{i}": v for i, v in enumerate(out)}
+        r, labels = {}, getattr(model.config, "id2label", None) or {}
+        logits = fields.get("logits"); kind = type(model).__name__
+        if p.get("top_k") and torch.is_tensor(logits):
+            k = max(1, min(int(p["top_k"]), logits.shape[-1])); masks = None
+            if kind.endswith("MaskedLM") and tok is not None and tok.mask_token_id is not None:
+                masks = enc["input_ids"] == tok.mask_token_id
+                if not masks.any(): raise ValueError(f"no {tok.mask_token} in the text")
+                logits = logits[masks]; name = lambda i: tok.decode([i]).strip()
+            elif logits.ndim == 2: name = lambda i: str(labels.get(i, i))
+            elif logits.ndim == 3 and kind.endswith("TokenClassification"): name = lambda i: str(labels.get(i, i))
+            else: raise ValueError(f"top_k does not apply to {kind}; read `logits` instead")
+            v, i = logits.float().softmax(-1).topk(k)
+            zipped = lambda vs, js: [{"label": name(int(j)), "score": float(s)} for s, j in zip(vs, js)]
+            if v.ndim == 2: r["top"] = [zipped(a, b) for a, b in zip(v.tolist(), i.tolist())]
+            else:
+                r["top"] = [[{"token": tok.convert_ids_to_tokens(int(t)), **zipped(a, b)[0]} for t, a, b, w in zip(ids, vs, js, mask) if w and int(t) not in tok.all_special_ids]
+                            for ids, vs, js, mask in zip(enc["input_ids"], v.tolist(), i.tolist(), enc["attention_mask"])]
+        if p.get("detect") is not None:
+            post = getattr(proc, "post_process_object_detection", None)
+            if post is None or not sizes: raise ValueError("this model does not detect objects in images")
+            r["objects"] = [[{"label": str(labels.get(int(c), int(c))), "score": float(s), "box": [round(x, 1) for x in b]} for s, c, b in zip(d["scores"].tolist(), d["labels"].tolist(), d["boxes"].tolist())]
+                            for d in post(out, threshold=float(p["detect"]), target_sizes=sizes)]
+        if p.get("pool"):
+            h = fields.get("last_hidden_state")
+            if h is None: raise ValueError("pool needs a model that returns last_hidden_state; load it with an {arch} such as BertModel")
+            w = enc.get("attention_mask"); w = torch.ones(h.shape[:2], device=h.device) if w is None or w.shape != h.shape[:2] else w
+            h = h.float()
+            if p["pool"] == "mean": h = (h * w[..., None]).sum(1) / w.sum(1, keepdim=True).clamp(min=1)
+            elif p["pool"] == "cls": h = h[:, 0]
+            elif p["pool"] == "last": h = h[torch.arange(len(h), device=h.device), (w * torch.arange(1, w.shape[1] + 1, device=h.device)).argmax(1)]
+            else: raise ValueError("pool must be mean, cls or last")
+            r["embeddings"] = tensor_ops.encode(F.normalize(h, dim=-1) if p.get("normalize", True) else h)
+            r["tokens_in"] = int(w.sum())
+        want = p.get("return")
+        if want is None: want = [] if r else [k for k, v in fields.items() if torch.is_tensor(v)]
+        if miss := [k for k in want if not torch.is_tensor(fields.get(k))]: raise ValueError(f"no output named {', '.join(miss)}; this model returns {', '.join(k for k, v in fields.items() if torch.is_tensor(v))}")
+        return {**r, "outputs": {k: tensor_ops.encode(fields[k]) for k in want}}
 
     # -- world models
     def _frames(self, m, p) -> torch.Tensor:

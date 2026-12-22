@@ -41,7 +41,9 @@ Author: Ariorad Moniri. License: Apache-2.0. Repository: https://github.com/Ario
 - POST /submit — {"kernel","size"} run a job (admin)
 - GET /jobs, GET /jobs/:id — job queue + history (admin)
 - GET /logs — recent errors/debug (admin)
-- POST /model/load — {"model","id","task":"text|stt|tts|world","replicas","push"} pin a model on native torch workers (admin)
+- POST /tensor — {"inputs","steps","outputs","grad"} run a graph of PyTorch operations on a worker (admin)
+- POST /model/infer, POST /v1/embeddings — run a model loaded with task "infer" (admin)
+- POST /model/load — {"model","id","task":"text|stt|tts|world|infer","replicas","push"} pin a model on native torch workers (admin)
 - POST /v1/audio/transcriptions, /v1/audio/speech, GET /v1/models — OpenAI-style speech API, WAV only (admin)
 - POST /model/world/{encode,surprise,rollout,plan} — V-JEPA 2 and LeWorldModel (admin)
 - GET /metrics — Prometheus metrics; scrape with Prometheus, visualize in Grafana (admin)
@@ -58,6 +60,7 @@ Run workers only on machines you own or are explicitly authorized to use. Runnin
 - apps/worker/worker.ts — worker agent (GPU/CPU, adaptive throttle, outbound WS, seal/compute)
 - scripts/install.sh, scripts/install.ps1 — one-liner installers (+ MOREGPU_SERVICE)
 - packages/ — tested TypeScript libraries (gpu, runtime, scheduler, coordinator, transport, protocol, integrity, crypto)
+- docs/TENSORS_AND_MODELS.md — tensor programs, any Transformers model, embeddings, batching
 - docs/SPEECH_AND_WORLD_MODELS.md, docs/DEPLOY.md, docs/PLAN.md — speech/world models, Kubernetes, roadmap + definition of done
 - docs/ADMIN.md — admin & operations guide
 - ACCEPTABLE_USE.md, CODE_OF_CONDUCT.md, SECURITY.md — governance

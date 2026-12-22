@@ -630,8 +630,9 @@ let relaySeq = 0;
 let trainingHome: string | null = null; // worker id hosting the single (non-DiLoCo) training session
 // TODO(review): a worker reports the resident MODELS it evicts on each load reply, but not evicted SHARDS, so
 // shardPlans can still point at a stage the worker no longer holds.
-type Task = 'text' | 'stt' | 'tts' | 'world';
-const MODAL_TASKS = ['stt', 'tts', 'world'];
+type Task = 'text' | 'stt' | 'tts' | 'world' | 'infer';
+const MODAL_TASKS = ['stt', 'tts', 'world', 'infer'];
+const DTYPES = ['f32', 'f16', 'bf16'];
 interface Replica { active: number; served: number }
 interface Resident { model: string; task: Task; replicas: Map<string, Replica>; created: number }
 const models = new Map<string, Resident>(); // resident model id → which workers hold a copy (always ≥1 replica)
@@ -689,6 +690,29 @@ async function serveOn(mid: string, op: string, payload: Record<string, unknown>
   stat.failed++;
   return { ok: false, error, status };
 }
+/** A worker's refusal of a bad request is the caller's mistake (422); a lost worker, timeout or full GPU is ours (5xx). */
+const serveStatus = (error: string, status: number) => status === 502 && !/disconnected|send failed|not loaded|timeout|out of memory|device-side|bad model reply/i.test(error) ? 422 : status;
+
+/** Run one tensor program on the least busy worker (or the named one). Programs hold no state, so a lost worker is retried elsewhere. */
+async function tensorOn(program: Record<string, unknown>, only?: string): Promise<{ ok: true; worker: string; data: Record<string, unknown> } | { ok: false; error: string; status: number }> {
+  const tried = new Set<string>(), t0 = Date.now();
+  const stat = serveStats.get('tensor') ?? { ok: 0, failed: 0, seconds: 0 };
+  serveStats.set('tensor', stat);
+  let error = only ? `worker ${only} is not connected or does not run tensor programs` : 'no worker that runs tensor programs is connected — start apps/worker/worker_torch.py', status = 503;
+  for (;;) {
+    const w = torchWorkers().filter((w) => w.caps.has('tensor') && !tried.has(w.id) && (only ? w.id === only : true))
+      .sort((a, b) => Number(!!a.paused) - Number(!!b.paused) || a.busyCount - b.busyCount)[0];
+    if (!w) break;
+    tried.add(w.id);
+    const r = await modelRPC(w, 'tensor', program);
+    if (r.ok) { stat.ok++; stat.seconds += (Date.now() - t0) / 1000; return { ok: true, worker: w.id, data: r.data ?? {} }; }
+    error = r.error ?? 'unknown worker error'; status = serveStatus(error, 502);
+    if (!/disconnected|send failed/.test(error)) break;
+  }
+  stat.failed++;
+  return { ok: false, error, status };
+}
+
 /** Resolve the model a request means: the named one, or the only one resident for that task. */
 function residentFor(task: Task, id?: string): { mid: string } | { error: string; status: number } {
   const ofTask = [...models].filter(([, r]) => r.task === task).map(([mid]) => mid);
@@ -774,7 +798,7 @@ async function relayRPC(w: Worker, kind: 'train' | 'model', pend: Map<string, Re
 }
 // COMPUTE relay ops that count toward a node's contribution (one call = one op). Serving forwards/decodes and
 // pipeline-shard stages, plus training inner-loops/steps. Everything else on the relay is transfer/setup.
-const SERVE_OPS = new Set(['forward', 'generate', 'chat', 'shard_forward', 'stt', 'tts', 'world']);
+const SERVE_OPS = new Set(['forward', 'generate', 'chat', 'shard_forward', 'stt', 'tts', 'world', 'infer', 'tensor']);
 const TRAIN_OPS = new Set(['inner', 'step']);
 const trainRPC = (w: Worker, op: string, payload: unknown) => relayRPC(w, 'train', pendingTrain, op, payload);
 const modelRPC = (w: Worker, op: string, payload: unknown) => relayRPC(w, 'model', pendingModel, op, payload);
@@ -805,7 +829,8 @@ const HF_REPO_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*(\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/
 const HF_AUX_FILES = ['config.json', 'generation_config.json', 'tokenizer.json', 'tokenizer_config.json',
   'special_tokens_map.json', 'vocab.json', 'merges.txt', 'added_tokens.json', 'tokenizer.model', 'chat_template.jinja'];
 // extra files a speech / video processor needs, on top of the tokenizer + config set above
-const HF_MODAL_FILES = ['preprocessor_config.json', 'video_preprocessor_config.json', 'processor_config.json', 'normalizer.json'];
+const HF_MODAL_FILES = ['preprocessor_config.json', 'video_preprocessor_config.json', 'processor_config.json', 'normalizer.json',
+  'vocab.txt', 'spiece.model', 'sentencepiece.bpe.model', 'source.spm', 'target.spm', 'chat_template.json'];
 const pushInFlight = new Set<string>(); // `${workerId}:${id}` currently being pushed — blocks a concurrent same-id race
 
 async function hfFetch(model: string, file: string): Promise<Response | null> {
@@ -851,7 +876,7 @@ async function streamFileToWorker(w: Worker, id: string, name: string, resp: Res
 // finalize=true (default): push_end assembles a RESIDENT serving model + drops staging. finalize=false: stage
 // the files ONLY and leave them for the caller's own loader (download-free TRAINING reads the staged dir in
 // train_load, then cleans up) — the difference between "serve this" and "fine-tune this without downloading".
-async function pushModelToWorker(w: Worker, model: string, id: string, fp16: boolean, finalize = true, task: Task = 'text'): Promise<Record<string, unknown>> {
+async function pushModelToWorker(w: Worker, model: string, id: string, fp16: boolean, finalize = true, task: Task = 'text', extra: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
   if (!HF_REPO_RE.test(model)) throw new Error(`bad model ref "${model}" — expected an HF repo id like "gpt2" or "Qwen/Qwen2.5-0.5B"`);
   const guard = `${w.id}:${id}`;
   if (pushInFlight.has(guard)) throw new Error(`a download-free push for "${id}" is already in progress on ${w.id} — wait for it to finish`);
@@ -891,7 +916,7 @@ async function pushModelToWorker(w: Worker, model: string, id: string, fp16: boo
       if (sentWeights === 0) throw new Error(`${model}: no weight files found`);
       log('info', `weight-push ${model} → ${w.id}: streamed ${(bytes / 1e6).toFixed(1)} MB (${weightFiles.length} shard(s))${finalize ? ', assembling…' : ' (staged for training)'}`);
       if (!finalize) return { staged: true, id, bytes };  // stage-only: the caller (train_load push) loads the staged dir
-      const end = await modelRPC(w, 'push_end', { id, model, fp16, ...(task === 'text' ? {} : { task }) });
+      const end = await modelRPC(w, 'push_end', { id, model, fp16, ...extra, ...(task === 'text' ? {} : { task }) });
       if (!end.ok) throw new Error(`push_end failed: ${end.error}`);
       return end.data ?? {};
     } catch (e) {
@@ -1759,6 +1784,20 @@ async function openaiApi(req: Request, url: URL): Promise<Response> {
     const wav = b64d(String(r.data.audio));
     return new Response((format === 'pcm' ? wav.slice(44) : wav) as BufferSource, { headers: { 'content-type': format === 'pcm' ? `audio/pcm;rate=${r.data.sample_rate}` : 'audio/wav', 'x-moregpu-worker': r.worker, 'x-moregpu-ms': String(Math.round(Number(r.data.ms))) } });
   }
+  if (req.method === 'POST' && url.pathname === '/v1/embeddings') {
+    const body = await req.json().catch(() => ({})) as { model?: string; input?: unknown; encoding_format?: string; pool?: string };
+    const text = typeof body.input === 'string' ? [body.input] : body.input;
+    if (!Array.isArray(text) || !text.length || !text.every((t) => typeof t === 'string' && t)) return fail('need {input}: a non-empty string or a list of them', 400);
+    const t = residentFor('infer', body.model);
+    if ('error' in t) return fail(t.error, t.status);
+    const r = await serveOn(t.mid, 'infer', { text, pool: body.pool ?? 'mean' });
+    if (!r.ok) return fail(r.error, serveStatus(r.error, r.status));
+    const e = r.data.embeddings as { shape: number[]; data: string };
+    const raw = b64d(e.data), dim = e.shape[1]!, row = dim * 4;
+    const one = (i: number) => { const b = raw.slice(i * row, (i + 1) * row); return body.encoding_format === 'base64' ? b64e(b) : [...new Float32Array(b.buffer, b.byteOffset, dim)]; };
+    const n = Number(r.data.tokens_in) || 0;
+    return json({ object: 'list', model: t.mid, data: text.map((_, index) => ({ object: 'embedding', index, embedding: one(index) })), usage: { prompt_tokens: n, total_tokens: n } });
+  }
   return fail(`no such endpoint: ${req.method} ${url.pathname}`, 404);
 }
 
@@ -1779,7 +1818,7 @@ async function handler(req: Request, info?: Deno.ServeHandlerInfo): Promise<Resp
       : new Response('no TLS cert: coordinator is running MOREGPU_INSECURE=1 (plaintext ws://)\n', { status: 404, headers: { 'content-type': 'text/plain' } });
   }
   if (url.pathname === '/help') return json({ kernels: KERNELS, endpoints: ['/ (dashboard)', '/health', '/device', '/gpu', '/workers', 'POST /workers/:id/control', 'POST /submit (?async=1)', '/jobs', '/jobs/:id', '/logs', '/metrics',
-    'POST /model/load {model, task?: text|stt|tts|world, replicas?, push?, async?}', '/model/status', 'POST /model/forward|generate|chat|unload', 'POST /model/shard {placement?: even|memory}', 'POST /model/world/encode|surprise|rollout|plan', '/v1/models', 'POST /v1/audio/transcriptions|translations|speech'], workerSchedule: 'MOREGPU_SCHEDULE=always|idle-only|HH:MM-HH:MM', auth: 'admin endpoints require Authorization: Bearer <admin token>' });
+    'POST /model/load {model, task?: text|stt|tts|world|infer, dtype?, replicas?, push?, async?}', '/model/status', 'POST /model/infer', 'POST /tensor', 'POST /v1/embeddings', 'POST /model/forward|generate|chat|unload', 'POST /model/shard {placement?: even|memory}', 'POST /model/world/encode|surprise|rollout|plan', '/v1/models', 'POST /v1/audio/transcriptions|translations|speech'], workerSchedule: 'MOREGPU_SCHEDULE=always|idle-only|HH:MM-HH:MM', auth: 'admin endpoints require Authorization: Bearer <admin token>' });
   // admin-gated
   if (['/gpu', '/device', '/workers', '/jobs', '/logs', '/metrics', '/weights', '/net'].some((p) => url.pathname === p || url.pathname.startsWith('/jobs/')) || url.pathname.startsWith('/workers/') || url.pathname.startsWith('/train/') || url.pathname.startsWith('/model/') || url.pathname.startsWith('/v1/') || (req.method === 'POST' && url.pathname === '/submit')) {
     if (!authOk(req)) return json({ error: 'unauthorized — send Authorization: Bearer <admin token>' }, 401);
@@ -2057,9 +2096,12 @@ async function handler(req: Request, info?: Deno.ServeHandlerInfo): Promise<Resp
   //   POST /model/load     { model, id?, fp16?, worker? }
   //   POST /model/forward  { id, input_ids:[...], return_logits?, topk? }  → { argmax, logits?, top? }
   if (req.method === 'POST' && url.pathname === '/model/load') {
-    const body = await req.json().catch(() => ({})) as { model?: string; id?: string; fp16?: boolean; worker?: string; workers?: string[]; replicas?: number; task?: string; push?: boolean; async?: boolean };
+    const body = await req.json().catch(() => ({})) as { model?: string; id?: string; fp16?: boolean; worker?: string; workers?: string[]; replicas?: number; task?: string; push?: boolean; async?: boolean; dtype?: string; arch?: string };
     if (!body.model) return json({ error: 'need {model}' }, 400);
     if (body.task !== undefined && !MODAL_TASKS.includes(body.task) && body.task !== 'text') return json({ error: `bad {task} "${body.task}" — expected text (default), ${MODAL_TASKS.join(', ')}` }, 400);
+    if (body.dtype !== undefined && !DTYPES.includes(body.dtype)) return json({ error: `bad {dtype} "${body.dtype}" — expected ${DTYPES.join(', ')}` }, 400);
+    if (body.arch !== undefined && body.task !== 'infer') return json({ error: '{arch} goes with task:"infer"' }, 400);
+    const extra = { ...(body.dtype ? { dtype: body.dtype } : {}), ...(body.arch ? { arch: body.arch } : {}) };
     if (body.async && !body.push) return json({ error: '{async} needs {push:true} — a worker-side download is always synchronous' }, 400);
     const model = body.model, task = (body.task ?? 'text') as Task;
     const cands = torchWorkers().filter((w) => task === 'text' || w.caps.has(task));
@@ -2088,9 +2130,9 @@ async function handler(req: Request, info?: Deno.ServeHandlerInfo): Promise<Resp
     const started = Date.now();
     const loadOne = async (w: Worker): Promise<Record<string, unknown>> => {
       let info: Record<string, unknown>;
-      if (body.push) info = await pushModelToWorker(w, model, mid, !!body.fp16, true, task); // download-free: the coordinator streams the weights
+      if (body.push) info = await pushModelToWorker(w, model, mid, !!body.fp16, true, task, extra); // download-free: the coordinator streams the weights
       else {
-        const r = await modelRPC(w, 'load', { model, id: mid, fp16: !!body.fp16, ...(task === 'text' ? {} : { task }) });
+        const r = await modelRPC(w, 'load', { model, id: mid, fp16: !!body.fp16, ...extra, ...(task === 'text' ? {} : { task }) });
         if (!r.ok) throw new Error(r.error);
         info = r.data ?? {};
       }
@@ -2174,6 +2216,22 @@ async function handler(req: Request, info?: Deno.ServeHandlerInfo): Promise<Resp
     const t = residentFor('world', body.id);
     if ('error' in t) return json({ error: t.error }, t.status);
     const r = await serveOn(t.mid, 'world', { ...body, op: world[1] });
+    return r.ok ? json({ ok: true, worker: r.worker, ...r.data }) : json({ error: r.error }, r.status);
+  }
+  // Any other Transformers model (load it with task:"infer"): text, images, audio or raw tensors in; tensors, labels, boxes, embeddings or text out.
+  //   POST /model/infer { id?, text?, text_pair?, images?, audio?, tensors?, generate?, top_k?, detect?, pool?, return? }
+  if (req.method === 'POST' && url.pathname === '/model/infer') {
+    const body = await req.json().catch(() => ({})) as Record<string, unknown> & { id?: string };
+    const t = residentFor('infer', body.id);
+    if ('error' in t) return json({ error: t.error }, t.status);
+    const r = await serveOn(t.mid, 'infer', body);
+    return r.ok ? json({ ok: true, worker: r.worker, ...r.data }) : json({ error: r.error }, serveStatus(r.error, r.status));
+  }
+  //   POST /tensor { inputs, steps, outputs, grad?, seed?, worker? } → { outputs } (see docs/TENSORS_AND_MODELS.md)
+  if (req.method === 'POST' && url.pathname === '/tensor') {
+    const { worker, ...program } = await req.json().catch(() => ({})) as Record<string, unknown> & { worker?: string };
+    if (!Array.isArray(program.steps)) return json({ error: 'need {steps: [{op, args, out}], outputs: [names]}' }, 400);
+    const r = await tensorOn(program, worker);
     return r.ok ? json({ ok: true, worker: r.worker, ...r.data }) : json({ error: r.error }, r.status);
   }
   if (url.pathname.startsWith('/v1/')) return openaiApi(req, url);

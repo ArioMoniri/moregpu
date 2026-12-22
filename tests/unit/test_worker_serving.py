@@ -82,3 +82,50 @@ def test_error_text_names_the_root_cause():
     with pytest.raises(ValueError) as e: load()
     assert W._err(e.value) == "no readable config.json [cause: ConnectionError: 429 Client Error: Too Many Requests]"
     assert W._err(ValueError("plain")) == "plain"
+
+
+# ---- batching, dtype, sharding --------------------------------------------------------------------
+@pytest.mark.parametrize("kind", ["gpt2", "llama"])
+def test_batched_requests_get_the_tokens_they_would_get_alone(kind, monkeypatch):
+    monkeypatch.setattr(W, "PREFIX_CACHE", 0); monkeypatch.setattr(W, "MAX_BATCH", 8)
+    m = tiny(kind); W.MODELS["m"] = m
+    reqs = [{"id": "m", "input_ids": [(7 * i + j) % 250 + 1 for j in range(3 + 5 * i)], "max_new_tokens": 4 + 3 * i} for i in range(5)]
+    want = [W.model_generate(r)["tokens"] for r in reqs]
+    m.generation_config.eos_token_id = m.config.eos_token_id = want[4][6]           # one request also stops early, another may not
+    want = [W.model_generate(r)["tokens"] for r in reqs]
+    got = W.generate_batch(reqs)
+    assert [g["tokens"] for g in got] == want and all(g["batched"] == 5 for g in got) and len(want[4]) < 16
+
+
+def test_one_bad_request_does_not_spoil_its_batch():
+    W.MODELS["m"] = tiny("llama"); ok = {"id": "m", "input_ids": [1, 2, 3], "max_new_tokens": 4}
+    got = W.generate_batch([ok, {**ok, "input_ids": [9999]}, ok, {**ok, "input_ids": [1] * 300}])
+    assert got[0]["tokens"] == got[2]["tokens"] == W.model_generate(ok)["tokens"] and isinstance(got[1], ValueError) and isinstance(got[3], ValueError)
+
+
+def test_waiting_requests_are_batched_per_model(monkeypatch):
+    import threading
+    monkeypatch.setattr(W, "PREFIX_CACHE", 0); monkeypatch.setattr(W, "MAX_BATCH", 4); monkeypatch.setitem(W._CEIL, 0, 1.0) if isinstance(W._CEIL, dict) else W._CEIL.__setitem__(0, 1.0)
+    W.MODELS["m"], W.MODELS["n"] = tiny("llama"), tiny("gpt2"); gate = threading.Event(); W.TORCH_POOL.submit(gate.wait)
+    futs = [W.submit_generate({"id": "mn"[i % 2], "input_ids": [1, 2, 3 + i], "max_new_tokens": 4}) for i in range(10)]; gate.set()
+    res = [f.result(60) for f in futs]
+    assert [r["tokens"] for r in res] == [W.model_generate({"id": "mn"[i % 2], "input_ids": [1, 2, 3 + i], "max_new_tokens": 4})["tokens"] for i in range(10)]
+    assert sorted(r.get("batched", 1) for r in res) == [1, 1] + [4] * 8 and not W._WAITING
+    with pytest.raises(RuntimeError, match="not loaded"): W.submit_generate({"id": "gone", "input_ids": [1]}).result(60)
+
+
+def test_only_this_stage_goes_to_the_device(tmp_path, monkeypatch):
+    """The whole model used to be moved first, so a model too big for one GPU could not be sharded at all."""
+    d = str(tmp_path / "m"); tiny("llama").save_pretrained(d); moved = []
+    real = torch.nn.Module.to
+    monkeypatch.setattr(torch.nn.Module, "to", lambda self, *a, **k: (moved.append(sum(p.numel() for p in self.parameters())), real(self, *a, **k))[1])
+    r = W.shard_load({"id": "s", "model": d, "start": 0, "end": 1, "first": True, "last": False})
+    W.SHARDS.clear()
+    assert moved and sum(moved) == r["params_held"]
+
+
+def test_serving_dtype(monkeypatch):
+    assert W._serve_dtype({"dtype": "bf16"}) == torch.float32  # CPU stays fp32
+    monkeypatch.setattr(W, "DEV", "cuda")
+    assert [W._serve_dtype(c) for c in ({}, {"fp16": True}, {"dtype": "bf16"})] == [torch.float32, torch.float16, torch.bfloat16]
+    with pytest.raises(ValueError): W._serve_dtype({"dtype": "int3"})

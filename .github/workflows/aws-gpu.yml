@@ -8,6 +8,9 @@ on:
     inputs:
       region: { description: AWS region, default: us-east-2 }
       extra_tags: { description: "Tags your account requires (Key=Value Key=Value)", default: "" }
+      instance_types: { description: "Machine types to try, in order", default: "g4dn.xlarge g5.xlarge g6.xlarge" }
+      replicas: { description: "Worker pods", default: "2" }
+      wide: { description: "--small, empty, or --large (needs a 24+ GB GPU)", default: "" }
 
 permissions:
   contents: read
@@ -22,6 +25,9 @@ jobs:
     env:
       AWS_REGION: ${{ inputs.region }}
       EXTRA_TAGS: ${{ inputs.extra_tags }}
+      INSTANCE_TYPES: ${{ inputs.instance_types }}
+      REPLICAS: ${{ inputs.replicas }}
+      WIDE: ${{ inputs.wide }}
     steps:
       - uses: actions/checkout@v4
       - uses: aws-actions/configure-aws-credentials@v4

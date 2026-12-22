@@ -227,3 +227,71 @@ def test_unload(tmp_path):
     h = M.ModalHost("cpu", max_models=2); n = fx.tiny_lewm(str(tmp_path))
     h.load({"id": "a", "model": n, "task": "world"}, src=f"{tmp_path}/{n}", local=True)
     assert h.unload("a") and not h.unload("a")
+
+
+# ---- any Transformers model -----------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def zoo(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("zoo")); h = M.ModalHost("cpu", max_models=8); h.root = root
+    for n in (fx.tiny_bert(root), fx.tiny_bert(root, "BertForMaskedLM", "mlm"), fx.tiny_bert(root, "BertForTokenClassification", "ner"), fx.tiny_vit(root), fx.tiny_bart(root)):
+        h.load({"id": n, "model": n, "task": "infer"}, src=f"{root}/{n}", local=True)
+    h.load({"id": "emb", "model": "tiny-bert", "task": "infer", "arch": "BertModel"}, src=f"{root}/tiny-bert", local=True)
+    return h
+
+
+def out(r, k): import tensor_ops; return tensor_ops.decode(r["outputs"][k])
+
+
+def test_infer_batches_text_like_transformers(zoo):
+    from transformers import AutoTokenizer
+    tok, m = AutoTokenizer.from_pretrained(f"{zoo.root}/tiny-bert"), zoo.models["tiny-bert"]["model"]
+    text = ["the cat sat", "a dog ran far ."]
+    want = m(**tok(text, return_tensors="pt", padding=True)).logits
+    r = zoo.dispatch("infer", {"id": "tiny-bert", "text": text, "return": ["logits"], "top_k": 2})
+    assert torch.allclose(out(r, "logits"), want, atol=1e-6)
+    assert [t[0]["label"] for t in r["top"]] == [["bad", "good"][i] for i in want.argmax(-1).tolist()]
+
+
+def test_infer_mask_and_token_labels(zoo):
+    r = zoo.dispatch("infer", {"id": "mlm", "text": "the [MASK] sat", "top_k": 3})
+    assert len(r["top"]) == 1 and len(r["top"][0]) == 3 and all(x["label"] in fx.WORDS for x in r["top"][0])
+    with pytest.raises(ValueError, match="MASK"): zoo.dispatch("infer", {"id": "mlm", "text": "the cat", "top_k": 3})
+    r = zoo.dispatch("infer", {"id": "ner", "text": ["the cat", "a dog ran"], "top_k": 1})
+    assert [[t["token"] for t in row] for row in r["top"]] == [["the", "cat"], ["a", "dog", "ran"]]
+
+
+def test_infer_embeddings_ignore_padding(zoo):
+    import tensor_ops
+    e = lambda t, **k: tensor_ops.decode(zoo.dispatch("infer", {"id": "emb", "text": t, "pool": "mean", **k})["embeddings"])
+    both = e(["the cat", "a dog ran far on the mat"])
+    assert torch.allclose(both[0], e("the cat")[0], atol=1e-5) and torch.allclose(both.norm(dim=1), torch.ones(2), atol=1e-5)
+    with pytest.raises(ValueError, match="last_hidden_state"): zoo.dispatch("infer", {"id": "tiny-bert", "text": "a", "pool": "mean"})
+
+
+def test_infer_images_raw_and_encoded_agree(zoo):
+    from PIL import Image
+    a = clip(1, 40, 40)[0]; buf = io.BytesIO(); Image.fromarray(a).save(buf, "PNG")
+    x, y = (zoo.dispatch("infer", {"id": "tiny-vit", "images": i}) for i in ({"frames": b64(a), "shape": list(a.shape)}, [{"data": base64.b64encode(buf.getvalue()).decode()}]))
+    assert out(x, "logits").shape == (1, 3) and torch.equal(out(x, "logits"), out(y, "logits"))
+    with pytest.raises(ValueError, match="unreadable image"): zoo.dispatch("infer", {"id": "tiny-vit", "images": {"data": "AAAA"}})
+
+
+def test_infer_seq2seq_generates(zoo):
+    m, r = zoo.models["tiny-bart"], zoo.dispatch("infer", {"id": "tiny-bart", "text": "the cat sat", "generate": {"max_new_tokens": 5}})
+    enc = m["tok"](["the cat sat"], return_tensors="pt")
+    assert r["tokens"] == m["model"].generate(input_ids=enc["input_ids"], attention_mask=enc["attention_mask"], max_new_tokens=5, do_sample=False, num_beams=1).tolist() and isinstance(r["text"][0], str)
+    with pytest.raises(ValueError, match="does not generate"): zoo.dispatch("infer", {"id": "tiny-vit", "images": {"frames": b64(clip(1)[0]), "shape": [40, 48, 3]}, "generate": True})
+
+
+def test_infer_tensors_in_and_bad_ids(zoo):
+    import tensor_ops
+    ids = torch.tensor([[2, 5, 6, 3]]); r = zoo.dispatch("infer", {"id": "tiny-bert", "tensors": {"input_ids": tensor_ops.encode(ids)}})
+    assert torch.allclose(out(r, "logits"), zoo.models["tiny-bert"]["model"](input_ids=ids).logits)
+    with pytest.raises(ValueError, match="input_ids must be"): zoo.dispatch("infer", {"id": "tiny-bert", "tensors": {"input_ids": tensor_ops.encode(ids + 1000)}})
+    with pytest.raises(ValueError, match="this model takes 32"): zoo.dispatch("infer", {"id": "tiny-bert", "text": "cat " * 40})
+
+
+@pytest.mark.parametrize("arch", ["os", "AutoModel", "PreTrainedModel.from_pretrained", "EvilModel", ""])
+def test_infer_never_runs_foreign_code(tmp_path, arch):
+    (tmp_path / "config.json").write_text('{"model_type": "x", "architectures": ["%s"], "auto_map": {"AutoModel": "evil.Evil"}}' % arch)
+    with pytest.raises(ValueError, match="not part of transformers"): M.ModalHost("cpu").load({"id": "e", "model": "e", "task": "infer"}, src=str(tmp_path), local=True)

@@ -238,10 +238,13 @@ class MoreGPU:
 
     # ---- resident-model serving (fast: the WHOLE forward runs on the worker, one round-trip per token) ----
     def model_load(self, model: str, id: str | None = None, fp16: bool = False, worker: str | None = None,
-                   push: bool = False, task: str | None = None, replicas: int | None = None) -> dict:
+                   push: bool = False, task: str | None = None, replicas: int | None = None,
+                   dtype: str | None = None, arch: str | None = None) -> dict:
         """Pin a whole model on a torch worker (frozen, eval). Needs apps/worker/worker_torch.py.
 
-        task: "stt" (Whisper), "tts" (VITS / MMS) or "world" (V-JEPA 2, LeWorldModel); default is a text model.
+        task: "stt" (Whisper), "tts" (VITS / MMS), "world" (V-JEPA 2, LeWorldModel) or "infer" (any other Transformers
+        architecture, see infer()); default is a text model. dtype: "f32", "f16" or "bf16" (GPU workers).
+        arch: for task="infer", a Transformers class to load instead of the one the checkpoint names.
         replicas: hold a copy on this many workers — requests are routed between them and survive losing one.
 
         push=True → DOWNLOAD-FREE: the coordinator fetches the weights from HF and streams them to the
@@ -258,6 +261,10 @@ class MoreGPU:
             body["task"] = task
         if replicas:
             body["replicas"] = replicas
+        if dtype:
+            body["dtype"] = dtype
+        if arch:
+            body["arch"] = arch
         return self._req("/model/load", "POST", body)
 
     # ---- speech and world models (load them with model_load(..., task="stt" | "tts" | "world")) ----
@@ -282,6 +289,32 @@ class MoreGPU:
         """World-model call. op: "encode", "surprise", "rollout" or "plan"; clips are
         frames=<base64 uint8 RGB>, shape=[T, H, W, 3] (see docs/SPEECH_AND_WORLD_MODELS.md)."""
         return self._req(f"/model/world/{op}", "POST", {**payload, **({"id": id} if id else {})})
+
+    # ---- any Transformers model, and plain tensor maths ----
+    def infer(self, id: str | None = None, *, text: Any = None, images: Any = None, audio: bytes | None = None,
+              tensors: dict | None = None, **options: Any) -> dict:
+        """Run a model loaded with task="infer". text: str or list. images: file bytes, an HxWx3 uint8 array, or a list.
+        tensors: {name: numpy array} passed to the model as they are. options: top_k, pool, detect, generate, text_pair,
+        return (names of outputs to send back). Tensor results come back as numpy arrays."""
+        import base64
+        from .tensors import decode, encode
+        body: dict[str, Any] = {**options, **({"id": id} if id else {})}
+        if text is not None: body["text"] = text
+        if images is not None:
+            one = lambda im: ({"data": base64.b64encode(im).decode()} if isinstance(im, (bytes, bytearray))
+                              else {"frames": base64.b64encode(im.tobytes()).decode(), "shape": list(im.shape)})
+            body["images"] = [one(im) for im in (images if isinstance(images, (list, tuple)) else [images])]
+        if audio is not None: body["audio"] = base64.b64encode(audio).decode()
+        if tensors: body["tensors"] = {k: encode(v) for k, v in tensors.items()}
+        r = self._req("/model/infer", "POST", body)
+        if "embeddings" in r: r["embeddings"] = decode(r["embeddings"])
+        r["outputs"] = {k: decode(v) for k, v in (r.get("outputs") or {}).items()}
+        return r
+
+    def torch(self, worker: str | None = None, seed: int | None = None):
+        """Write PyTorch-style code that runs on the pool: t = pool.torch(); y = t.softmax(t(x) @ t(w), dim=-1); y.numpy()."""
+        from .tensors import Torch
+        return Torch(self, worker, seed)
 
     def _raw(self, path: str, data: bytes, content_type: str) -> bytes:
         req = urllib.request.Request(self.base + path, data=data, method="POST", headers={
