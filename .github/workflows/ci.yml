@@ -27,6 +27,9 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: Lint
+        run: npm run lint
+
       - name: Test
         run: npm test
 
@@ -44,6 +47,60 @@ jobs:
 
       - name: Type-check apps
         run: deno check apps/worker/worker.ts apps/coordinator/server.ts
+
+  modalities:
+    name: Speech + world models (transformers ${{ matrix.transformers }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        transformers: ['>=4.53,<5', '>=5,<6']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install worker deps (CPU torch — no models downloaded)
+        run: |
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install cryptography websockets numpy safetensors pytest expecttest hypothesis scipy sentencepiece protobuf 'transformers${{ matrix.transformers }}'
+      - name: Unit tests — audio, Whisper, VITS, V-JEPA 2, LeWM, prefix cache, residency
+        run: python -m pytest -q tests/unit
+      - name: Pool test — modalities, replicas, prefix routing, failover, eviction
+        run: python3 tests/e2e/modal_pool.py
+      - name: Tensor operations — every one we offer, on PyTorch's own samples
+        run: python3 tests/op_sweep.py cpu
+      - name: Pool test — tensor programs, any Transformers model, embeddings, batching
+        run: python3 tests/e2e/wide_pool.py
+
+  pods:
+    name: Kubernetes pods (kind, CPU, real checkpoints)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shell scripts are clean
+        run: shellcheck -S warning deploy/k8s/deploy.sh scripts/aws_gpu_test.sh scripts/pod_tests.sh scripts/local_pool.sh
+      - name: Build both images
+        run: |
+          docker build -t moregpu-coordinator .
+          docker build -f Dockerfile.worker -t moregpu-worker --build-arg TORCH_INDEX=https://download.pytorch.org/whl/cpu .
+      - name: Create a cluster and load the images
+        run: |
+          kind create cluster --wait 120s
+          kind load docker-image moregpu-coordinator moregpu-worker
+      - name: Deploy the pods and test them (speech, LeWM planning, classifiers, detection, embeddings, tensors, failover under load)
+        run: |
+          pip install numpy
+          kubectl kustomize deploy/k8s/gpu >/dev/null && kubectl kustomize deploy/k8s/gpu-shared >/dev/null
+          bash deploy/k8s/deploy.sh base bash scripts/pod_tests.sh --skip vjepa
+      - name: Cluster state on failure
+        if: failure()
+        run: kubectl -n moregpu get pods,events -o wide; kubectl -n moregpu describe pods
 
   native:
     name: Native torch worker (smoke)
@@ -73,7 +130,7 @@ jobs:
           pip install cryptography websockets numpy 'transformers>=4.44,<5' safetensors
 
       - name: Compile-check native code
-        run: python -m py_compile apps/worker/worker_torch.py examples/*.py clients/python/moregpu/__init__.py
+        run: python -m py_compile apps/worker/worker_torch.py apps/worker/modalities.py apps/worker/tensor_ops.py examples/*.py clients/python/moregpu/__init__.py
 
       - name: Torch worker smoke (coordinator + CPU torch worker + verified kernels)
         run: bash scripts/smoke_torch.sh

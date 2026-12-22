@@ -238,8 +238,14 @@ class MoreGPU:
 
     # ---- resident-model serving (fast: the WHOLE forward runs on the worker, one round-trip per token) ----
     def model_load(self, model: str, id: str | None = None, fp16: bool = False, worker: str | None = None,
-                   push: bool = False) -> dict:
+                   push: bool = False, task: str | None = None, replicas: int | None = None,
+                   dtype: str | None = None, arch: str | None = None) -> dict:
         """Pin a whole model on a torch worker (frozen, eval). Needs apps/worker/worker_torch.py.
+
+        task: "stt" (Whisper), "tts" (VITS / MMS), "world" (V-JEPA 2, LeWorldModel) or "infer" (any other Transformers
+        architecture, see infer()); default is a text model. dtype: "f32", "f16" or "bf16" (GPU workers).
+        arch: for task="infer", a Transformers class to load instead of the one the checkpoint names.
+        replicas: hold a copy on this many workers — requests are routed between them and survive losing one.
 
         push=True → DOWNLOAD-FREE: the coordinator fetches the weights from HF and streams them to the
         worker, which never touches the hub and stages them in RAM (zero SSD). One-time transfer, so it
@@ -251,7 +257,70 @@ class MoreGPU:
             body["worker"] = worker
         if push:
             body["push"] = True
+        if task:
+            body["task"] = task
+        if replicas:
+            body["replicas"] = replicas
+        if dtype:
+            body["dtype"] = dtype
+        if arch:
+            body["arch"] = arch
         return self._req("/model/load", "POST", body)
+
+    # ---- speech and world models (load them with model_load(..., task="stt" | "tts" | "world")) ----
+    def transcribe(self, wav: bytes, id: str | None = None, language: str | None = None,
+                   translate: bool = False, verbose: bool = False) -> dict:
+        """Speech → text for a WAV file's bytes: {text}, plus {duration, segments} when verbose."""
+        import uuid
+        fields = {"response_format": "verbose_json" if verbose else "json", "model": id, "language": language}
+        mark = uuid.uuid4().hex
+        parts = [f'--{mark}\r\ncontent-disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items() if v]
+        parts += [f'--{mark}\r\ncontent-disposition: form-data; name="file"; filename="audio.wav"\r\ncontent-type: audio/wav\r\n\r\n'.encode(),
+                  wav, f"\r\n--{mark}--\r\n".encode()]
+        path = "/v1/audio/translations" if translate else "/v1/audio/transcriptions"
+        return json.loads(self._raw(path, b"".join(parts), f"multipart/form-data; boundary={mark}"))
+
+    def speech(self, text: str, id: str | None = None, speed: float = 1.0, seed: int = 0) -> bytes:
+        """Text → speech; returns the bytes of a WAV file."""
+        body = {"input": text, "speed": speed, "seed": seed, **({"model": id} if id else {})}
+        return self._raw("/v1/audio/speech", json.dumps(body).encode(), "application/json")
+
+    def world(self, op: str, id: str | None = None, **payload: Any) -> dict:
+        """World-model call. op: "encode", "surprise", "rollout" or "plan"; clips are
+        frames=<base64 uint8 RGB>, shape=[T, H, W, 3] (see docs/SPEECH_AND_WORLD_MODELS.md)."""
+        return self._req(f"/model/world/{op}", "POST", {**payload, **({"id": id} if id else {})})
+
+    # ---- any Transformers model, and plain tensor maths ----
+    def infer(self, id: str | None = None, *, text: Any = None, images: Any = None, audio: bytes | None = None,
+              tensors: dict | None = None, **options: Any) -> dict:
+        """Run a model loaded with task="infer". text: str or list. images: file bytes, an HxWx3 uint8 array, or a list.
+        tensors: {name: numpy array} passed to the model as they are. options: top_k, pool, detect, generate, text_pair,
+        return (names of outputs to send back). Tensor results come back as numpy arrays."""
+        import base64
+        from .tensors import decode, encode
+        body: dict[str, Any] = {**options, **({"id": id} if id else {})}
+        if text is not None: body["text"] = text
+        if images is not None:
+            one = lambda im: ({"data": base64.b64encode(im).decode()} if isinstance(im, (bytes, bytearray))
+                              else {"frames": base64.b64encode(im.tobytes()).decode(), "shape": list(im.shape)})
+            body["images"] = [one(im) for im in (images if isinstance(images, (list, tuple)) else [images])]
+        if audio is not None: body["audio"] = base64.b64encode(audio).decode()
+        if tensors: body["tensors"] = {k: encode(v) for k, v in tensors.items()}
+        r = self._req("/model/infer", "POST", body)
+        if "embeddings" in r: r["embeddings"] = decode(r["embeddings"])
+        r["outputs"] = {k: decode(v) for k, v in (r.get("outputs") or {}).items()}
+        return r
+
+    def torch(self, worker: str | None = None, seed: int | None = None):
+        """Write PyTorch-style code that runs on the pool: t = pool.torch(); y = t.softmax(t(x) @ t(w), dim=-1); y.numpy()."""
+        from .tensors import Torch
+        return Torch(self, worker, seed)
+
+    def _raw(self, path: str, data: bytes, content_type: str) -> bytes:
+        req = urllib.request.Request(self.base + path, data=data, method="POST", headers={
+            "content-type": content_type, "authorization": f"Bearer {self.token}"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return r.read()
 
     def model_forward(self, input_ids: Sequence[int], id: str | None = None,
                       return_logits: bool = False, topk: int | None = None) -> dict:

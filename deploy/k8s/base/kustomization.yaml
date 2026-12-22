@@ -1,0 +1,5 @@
+# CPU pool: one coordinator, two workers. Apply with ../deploy.sh, which also creates the moregpu-pool Secret.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: moregpu
+resources: [coordinator.yaml, worker.yaml]
