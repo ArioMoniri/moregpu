@@ -111,3 +111,17 @@ def test_programs_run_without_tf32_and_leave_the_setting_alone(monkeypatch):
     T.run({"x": 1}, "cpu")
     with pytest.raises(ZeroDivisionError): T.run({"x": 0}, "cpu")
     assert seen == [(*before[:-1], False)] * 2 and state() == before
+
+
+def test_kept_tensors_are_reused_freed_and_capped(monkeypatch):
+    T.KEPT.clear(); x = torch.arange(6.0).reshape(2, 3); base = {"steps": [], "outputs": []}
+    h = T.run({**base, "inputs": {"x": T.encode(x)}, "steps": [{"op": "mul", "args": [R("x"), 2], "out": "y"}], "keep": ["x", "y"]}, "cpu")["kept"]
+    r = T.run({"inputs": {"a": {"kept": h["y"]}, "x": {"kept": h["x"]}}, "steps": [{"op": "sum", "args": [R("a")], "out": "s"}, {"op": "mul", "args": [R("x"), R("x")], "out": "q"},
+               {"op": "sum", "args": [R("q")], "out": "l"}], "outputs": ["s"], "grad": {"of": "l", "wrt": ["x"]}}, "cpu")["outputs"]
+    assert T.decode(r["s"]) == 30 and torch.equal(T.decode(r["grad:x"]), 2 * x) and not T.KEPT[h["x"]].requires_grad
+    T.run({**base, "free": [h["x"]]}, "cpu")
+    with pytest.raises(LookupError, match="not on this worker"): T.run({**base, "inputs": {"x": {"kept": h["x"]}}, "outputs": ["x"]}, "cpu")
+    monkeypatch.setattr(T, "MAX_KEPT", 48)
+    new = T.run({**base, "inputs": {"x": T.encode(x)}, "keep": ["x"]}, "cpu")["kept"]["x"]; assert set(T.KEPT) == {h["y"], new}
+    T.run({**base, "inputs": {"y": {"kept": h["y"]}, "x": T.encode(x)}, "keep": ["x"]}, "cpu"); assert new not in T.KEPT and h["y"] in T.KEPT  # least recently used goes
+    with pytest.raises(ValueError, match="KEEP_BYTES"): T.run({**base, "inputs": {"x": T.encode(torch.zeros(99))}, "keep": ["x"]}, "cpu")

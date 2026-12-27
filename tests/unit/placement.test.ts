@@ -33,6 +33,11 @@ describe('splitLayersByMemory (exo-style memory-weighted pipeline split)', () =>
 const seq = (n: number, from = 0) => Array.from({ length: n }, (_, i) => i + from);
 
 describe('PrefixIndex', () => {
+  it('remembers as many prompts as the worker says it keeps', () => {
+    const ix = new PrefixIndex(1, 1);
+    for (const t of [1, 2, 3]) ix.record('w', 'm', [t], 2);
+    expect([1, 2, 3].map((t) => ix.overlap('w', 'm', [t]))).toEqual([0, 1, 1]);
+  });
   it('matches only whole leading blocks', () => {
     const ix = new PrefixIndex(4);
     ix.record('w1', 'm', seq(10)); // blocks [0..3][4..7]; the partial tail is not indexed

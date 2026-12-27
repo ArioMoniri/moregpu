@@ -1,6 +1,6 @@
 # Tensor maths and any Transformers model
 
-Both need a native torch worker (`apps/worker/worker_torch.py`) with `tensor_ops.py` and `modalities.py` next to it, as in the
+Both need a native torch worker (`apps/worker/worker_torch.py`) with `tensor_ops.py`, `modalities.py` and `batching.py` next to it, as in the
 worker image. For speech and world models see [SPEECH_AND_WORLD_MODELS.md](SPEECH_AND_WORLD_MODELS.md).
 
 ## Tensor programs
@@ -19,6 +19,12 @@ a, b = t.run(u, s)                      # several results from one run
 
 loss = t.F.cross_entropy(x @ w, labels)
 value, (dw,) = loss.backward(w)         # gradients
+
+w = t(w_numpy).keep()                   # stays on the worker after the first run
+(t(x1) @ w).numpy(); (t(x2) @ w).numpy()  # w is sent once
+w.free()
+
+y = pool.torch().map(lambda t, part: t.softmax(part @ t(w_numpy), dim=-1), big_x)   # big_x in pieces, on all workers at once
 ```
 
 Over HTTP it is plain data (`$` names a tensor):
@@ -28,8 +34,12 @@ curl -s $BASE/tensor -H "authorization: Bearer $TOKEN" -H "content-type: applica
   "steps": [{"op": "arange", "args": [6], "out": "a"}, {"op": "sum", "args": [{"$": "a"}], "out": "s"}], "outputs": ["s"]}'
 ```
 
-- **One program runs on one worker.** Programs sent at the same time spread over the workers; a single program is not split.
-- Nothing stays on the worker afterwards, so the inputs travel each time. Put work that belongs together in one program.
+- **One program runs on one worker.** Programs sent at the same time spread over the workers. `map` splits arrays along their first
+  dimension, sends one program per piece and joins the results, so it fits work where the rows do not depend on each other.
+- Inputs travel each time unless you `keep()` them. A program that uses a kept tensor goes to the worker that holds it. If that worker
+  leaves, or needed the room, the SDK sends or computes the tensor again. A worker keeps at most 2 GiB
+  (`MOREGPU_TENSOR_KEEP_BYTES`); the least recently used go first. Over HTTP: `"keep": ["w"]` returns `kept: {"w": "<handle>"}`,
+  `{"kept": "<handle>"}` is an input, `"free": ["<handle>"]` releases it, and a handle that is gone gives status 410.
 - A program may hold at most 4 GiB of tensors at once (`MOREGPU_TENSOR_MAX_BYTES` on the worker); sizes are checked before allocating.
 - Only the operations below run. They are data, never code. In-place operations and `out=` are not offered.
 - `seed` makes random operations repeatable on the same kind of device; a CPU and a GPU draw different numbers.
@@ -67,9 +77,18 @@ is never used. `replicas`, `push`, `dtype` (`f32`, `f16`, `bf16`) and failover w
 
 ## Batching text requests
 
-With `MOREGPU_BATCH=16` on a worker, `/model/generate` requests that arrive while it is busy are decoded together, up to 16 at a
-time. It is off by default and on in the Kubernetes manifests. In fp32 the answers are the ones each request would get alone; in half
-precision a near-tie between two words can fall the other way. A batched request does not use the prefix cache.
+With `MOREGPU_BATCH=16` on a worker, up to 16 `/model/generate` and `/model/chat` requests per model decode together. A new request
+joins the running batch at the next token, and a finished one leaves at once, so a short question does not wait for a long answer.
+Batches decode in turns of about 0.25 s, and other work gets the worker in between. It is off by default and on in the Kubernetes
+manifests. In fp32 the answers are the ones each request would get alone; in half precision a near-tie between two words can fall the
+other way. The prefix cache works for batched requests too.
+
+Joining needs a plain attention cache: GPT-2, Llama, Mistral, Qwen2 and Qwen3 without a sliding window. For other models, `generate`
+requests that are waiting at the same moment are decoded as one batch, and chats run one at a time.
+
+`/model/chat` with `"stream": true` answers with server-sent events: `{"delta": "…"}` while the text is written, then
+`{"done": true, "text": …}`, or `{"error": …}`. In the SDK: `pool.chat("Hello", on_text=print)`. If a worker is lost, a greedy answer
+continues from another replica; a sampled one that has begun ends with an error, because it could not be repeated.
 
 ## Measured
 

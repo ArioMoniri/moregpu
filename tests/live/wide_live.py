@@ -99,10 +99,12 @@ def state_space(pool, _):
 
 
 def ctc(pool, big):
-    stt = [("facebook/wav2vec2-base-960h", None), *([("openai/whisper-large-v3-turbo", "f16")] if big else [])]
+    stt = [("facebook/wav2vec2-base-960h", None), ("openai/whisper-tiny.en", None), *([("openai/whisper-large-v3-turbo", "f16")] if big else [])]
     pool.model_load("facebook/mms-tts-eng", id="tts", task="tts"); wav = pool.speech(SENTENCE, id="tts"); pool.model_unload("tts")
     for m, d in stt:
-        pool.model_load(m, id="stt", task="stt", dtype=d); s = time.time(); txt = pool.transcribe(wav, id="stt")["text"]; s = time.time() - s; pool.model_unload("stt")
+        pool.model_load(m, id="stt", task="stt", dtype=d); s = time.time(); txt = pool.transcribe(wav, id="stt")["text"]; s = time.time() - s
+        at, t0 = [], time.time(); streamed = pool.transcribe(wav, id="stt", on_text=lambda x: at.append((time.time() - t0, x)))["text"]; pool.model_unload("stt")
+        check(at and streamed == txt == "".join(x for _, x in at), f"…streamed in {len(at)} pieces, same text, first after {at[0][0] if at else 0:.2f} s"); REPORT[f"first_partial_s {m}"] = round(at[0][0], 3) if at else None
         check(wer(SENTENCE, txt) <= 0.25, f"{m}: word error rate {wer(SENTENCE, txt):.0%} in {s:.2f} s")
 
 
@@ -113,12 +115,41 @@ def batching(pool, big):
     rng = np.random.default_rng(0); ask = lambda i: pool._req("/model/generate", "POST", {"id": "llm", "input_ids": prompts[i], "max_new_tokens": n}); n = 64 if big else 16
     prompts = [[int(x) for x in rng.integers(1000, 20000, 40 + i)] for i in range(17)]; ask(16)
     s = time.time(); alone = [ask(i) for i in range(4)]; solo = sum(g["n"] for g in alone) / (time.time() - s)
-    with ThreadPoolExecutor(16) as ex:
-        s = time.time(); got = list(ex.map(ask, range(16))); many = sum(g["n"] for g in got) / (time.time() - s)
+    rate = {}
+    for k in (8, 16):
+        with ThreadPoolExecutor(k) as ex: s = time.time(); got = list(ex.map(ask, range(k))); rate[k] = sum(g["n"] for g in got) / (time.time() - s)
+    many = rate[16]
+    with ThreadPoolExecutor(4) as ex:  # a short request sent while a long one is being written
+        t0 = time.time(); done = {}; slow = lambda: (pool._req("/model/generate", "POST", {"id": "llm", "input_ids": prompts[0], "max_new_tokens": 12 * n}), done.update(long=time.time() - t0))
+        f = ex.submit(slow); time.sleep(0.5); short = pool._req("/model/generate", "POST", {"id": "llm", "input_ids": prompts[1], "max_new_tokens": 4}); done["short"] = time.time() - t0 - 0.5; f.result()
     same = sum(g["tokens"] == h["tokens"] for g, h in zip(alone, got)); biggest = max(g.get("batched", 1) for g in got)
-    REPORT.update(tok_s_1=round(solo, 1), tok_s_16=round(many, 1), batch=biggest, batch_same_of_4=same)
+    REPORT.update(tok_s_1=round(solo, 1), tok_s_8=round(rate[8], 1), tok_s_16=round(many, 1), joins_s=round(done["short"], 2), long_s=round(done["long"], 2), batch=biggest, batch_same_of_4=same)
     check(biggest == 1 or many > 2 * solo, f"16 at once: {many:.0f} tokens/s against {solo:.0f} one by one (batches up to {biggest}; {same}/4 answers identical to running alone)")
+    check(biggest == 1 or rate[8] >= 3 * solo or not big, f"8 at once: {rate[8]:.0f} tokens/s, {rate[8] / solo:.1f} times one by one")
+    check(biggest == 1 or short["batched"] > 1 and done["short"] < done["long"] / 2, f"a short request joins a running batch: answered in {done['short']:.2f} s, the long one took {done['long']:.1f} s")
+    pieces = []; s = pool.chat("Name the days of the week.", id="llm", max_new_tokens=48, on_text=pieces.append)["text"]
+    check(len(pieces) > 1 and s == "".join(pieces) and "Tuesday" in s, f"chat streams in {len(pieces)} pieces")
+    longs = [[int(x) for x in rng.integers(1000, 20000, 1500)] for _ in range(6)]; one = lambda p: pool._req("/model/generate", "POST", {"id": "llm", "input_ids": p, "max_new_tokens": 2})
+    cold = [one(p) for p in longs]
+    if sum(w["id"] == r["worker"] and "prefix" in (w.get("caps") or []) for w in pool.workers()) or one(longs[-1])["prefix_reused"]:
+        hot, back = one(longs[-1]), one(longs[0]); c = sorted(g["ms"] for g in cold[1:])[2]  # the worker keeps four on the GPU, so the first one went to main memory
+        REPORT.update(prefill1500_ms=round(c), prefix_gpu_ms=round(hot["ms"]), prefix_cpu_ms=round(back["ms"]))
+        check(back["prefix_reused"] >= 1499 and back["ms"] < c and back["tokens"] == cold[0]["tokens"], f"a 1,500-token prefix: {c:.0f} ms computed, {hot['ms']:.0f} ms from the GPU cache, {back['ms']:.0f} ms after it moved to main memory, same tokens")
     pool.model_unload("llm")
+
+
+def split(pool, big):
+    print("\n== kept tensors, split programs ==", flush=True)
+    rng = np.random.default_rng(0); n = 2048 if big else 1024; w = rng.normal(size=(n, n)).astype("f4"); x = rng.normal(size=(8, n)).astype("f4"); t = pool.torch(); k = t(w).keep(); took = []
+    for _ in range(3): s = time.time(); y = (t(x) @ k).numpy(); took.append(time.time() - s)
+    k.free(); check(np.allclose(y, x @ w, atol=1e-2) and min(took[1:]) < took[0], f"{n}x{n} matrix kept on the worker: {took[0]:.2f} s the first time, then {min(took[1:]):.3f} s"); REPORT.update(keep_first_s=round(took[0], 3), keep_again_s=round(min(took[1:]), 3))
+    def f(t, p):
+        a = p @ p.transpose(-1, -2) / 384
+        for _ in range(400 if big else 60): a = t.tanh(a @ a)
+        return a.sum(-1)
+    batch = rng.normal(size=(32 if big else 24, 384, 384)).astype("f4"); time_ = lambda parts: (lambda s: (pool.torch().map(f, batch, parts=parts), time.time() - s))(time.time())
+    time_(None); (one, a), (many, b) = min((time_(1) for _ in range(2)), key=lambda r: r[1]), min((time_(None) for _ in range(2)), key=lambda r: r[1]); REPORT["split_speedup"] = round(a / b, 2)
+    check(np.allclose(one, many, atol=1e-3), f"one program over {len(pool.workers())} workers == the same on one, {a / b:.1f} times as fast")
 
 
 def sharding(pool, big):
@@ -135,7 +166,7 @@ def main():
     pool = MoreGPU(os.environ["MOREGPU_BASE"], os.environ["MOREGPU_ADMIN_TOKEN"], timeout=1200); ws = pool.workers()
     gpu = all("cuda" in str(w.get("label")) for w in ws); print(f"== {len(ws)} workers, {'GPU' if gpu else 'CPU'} ==", flush=True)
     jobs = [("tensors", lambda: tensors(pool, gpu))] + [(n, lambda n=n: case(pool, n, None)) for n in (SMALL if a.small else CASES)]
-    if not a.small: jobs += [(f.__name__, lambda f=f: f(pool, a.large)) for f in (state_space, ctc, batching, sharding)]
+    if not a.small: jobs += [(f.__name__, lambda f=f: f(pool, a.large)) for f in (state_space, ctc, batching, split, sharding)]
     for name, fn in jobs:
         if a.only and name not in a.only: continue
         s = time.time()

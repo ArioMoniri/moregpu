@@ -49,13 +49,13 @@ export class PrefixIndex {
 
   blocks(length: number): number { return Math.ceil(length / this.blockSize); }
 
-  record(worker: string, model: string, tokens: ArrayLike<number>): void {
+  record(worker: string, model: string, tokens: ArrayLike<number>, keeps = this.maxPrompts): void {
     const models = this.held.get(worker) ?? new Map<string, number[][]>();
     this.held.set(worker, models);
     const prompts = models.get(model) ?? [];
     models.set(model, prompts);
     prompts.push(this.hashes(tokens));
-    while (prompts.length > this.maxPrompts) prompts.shift();
+    while (prompts.length > keeps) prompts.shift();
   }
 
   /** Number of leading blocks of `tokens` this worker should have cached. */

@@ -386,9 +386,14 @@ class ModalHost:
                 kw = {"do_sample": False, "num_beams": 1}
                 if p.get("language") and getattr(model.generation_config, "is_multilingual", False): kw["language"] = str(p["language"])
                 if p.get("translate"): kw["task"] = "translate"
+                if p.get("_partial"):
+                    before = " ".join(s["text"] for s in segs if s["text"])
+                    kw["streamer"] = p["_streamer"](lambda t: proc.batch_decode([t], skip_special_tokens=True)[0].strip(),
+                                                    lambda t: p["_partial"](f"{before} {t}".strip()))
                 ids = model.generate(**enc, **kw)
             text = proc.batch_decode(ids, **({} if m["ctc"] else {"skip_special_tokens": True}))[0].strip()
             segs.append({"start": round(s / sr, 3), "end": round(e / sr, 3), "text": text})
+            if p.get("_partial"): p["_partial"](" ".join(s["text"] for s in segs if s["text"]))
         return {"text": " ".join(s["text"] for s in segs if s["text"]), "segments": segs, "duration_s": dur}
 
     @contextlib.contextmanager

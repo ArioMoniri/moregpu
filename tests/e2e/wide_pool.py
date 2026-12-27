@@ -89,6 +89,51 @@ def batching(sdk, root, procs):
     check(max(g.get("batched", 1) for g in got) > 1, f"…and they were batched (sizes {sorted({g.get('batched', 1) for g in got})})")
 
 
+def streaming(sdk, root):
+    print("\n== streaming ==")
+    shutil.copytree(f"{root}/tiny-llama", f"{root}/tiny-chat"); transformers.AutoTokenizer.from_pretrained(f"{root}/tiny-bert").save_pretrained(f"{root}/tiny-chat")
+    sdk.model_load("tiny-chat", id="chat", push=True, replicas=2)
+    ask = dict(prompt="the cat sat", id="chat", max_new_tokens=50); want = sdk.chat(**ask); pieces = []
+    got = sdk.chat(**ask, on_text=pieces.append)
+    check(got["text"] == want["text"] == "".join(pieces) and got["n"] == want["n"], f"chat in {len(pieces)} pieces == chat in one")
+    with ThreadPoolExecutor(8) as ex: many = list(ex.map(lambda i: sdk.chat(**ask, on_text=lambda s: None)["text"], range(8)))
+    check(set(many) == {want["text"]}, "8 streams at once, same text")
+    sdk.model_unload("chat")
+
+
+def kept_tensors(sdk):
+    print("\n== kept tensors, split programs ==")
+    rng = np.random.default_rng(0); w = rng.normal(size=(300, 300)).astype("f4"); x = rng.normal(size=(2, 300)).astype("f4")
+    sent, req = [], sdk._req
+    sdk._req = lambda path, method="GET", body=None, **k: (sent.append(len(str(body))), req(path, method, body, **k))[1]
+    t = sdk.torch(); k = t(w).keep(); double = (k * 2).keep()
+    a = (t(x) @ k).numpy(); b = (t(x) @ double).numpy(); c = (t(x) @ double).numpy()
+    check(np.allclose(a, x @ w, atol=1e-4) and np.allclose(b, 2 * a, atol=1e-4) and (b == c).all(), "programs with a kept matrix")
+    check(sent[0] > 400_000 and max(sent[1:3]) < 10_000, f"the matrix was sent once ({sent[0]} characters, then {sent[1]} and {sent[2]})")
+    req("/tensor", "POST", {"steps": [], "outputs": [], "free": [k._kept, double._kept]})
+    check(np.allclose((t(x) @ double).numpy(), b), "a kept tensor the worker no longer has is made again")
+    home = double._kept; double.free(); sdk._req = req; sdk.retries = 1
+    check(refused(lambda: req("/tensor", "POST", {"inputs": {"x": {"kept": home}}, "steps": [], "outputs": ["x"]}), 410), "a freed handle is refused (410)")
+    check(refused(lambda: req("/tensor", "POST", {"inputs": {"x": {"kept": "gone/ab"}}, "steps": [], "outputs": ["x"]}), 410), "so is one on a worker that left")
+    big = rng.normal(size=(41, 30)).astype("f4")
+    check(np.allclose(sdk.torch().map(lambda t, p: t.softmax(p @ t(w[:30, :30]), dim=-1), big), F.softmax(torch.from_numpy(big @ w[:30, :30]), -1), atol=1e-5), "map over the workers == one program")
+
+
+def spread(sdk):
+    big = np.zeros((900, 900), "f4"); used = []
+    def one(_): r = sdk._req("/tensor", "POST", {"inputs": {"x": {"dtype": "float32", "shape": [900, 900], "data": base64.b64encode(big.tobytes()).decode()}}, "steps": [{"op": "sum", "args": [{"$": "x"}], "out": "s"}], "outputs": ["s"]}); return r["worker"]
+    with ThreadPoolExecutor(2) as ex: used = [set(ex.map(one, range(2))) for _ in range(4)]
+    check(sum(len(u) == 2 for u in used) >= 3, f"two large programs at once go to two workers ({[len(u) for u in used]})")
+
+
+def shard_eviction(sdk):
+    print("\n== evicted shards ==")
+    ids = [1, 2, 3, 4]; sdk.shard_load("tiny-llama", id="s0", push=True); want = sdk.shard_generate(ids, 6, id="s0")
+    for i in range(1, 5): sdk.shard_load("tiny-gpt2", id=f"s{i}", push=True)  # a worker holds four
+    with ThreadPoolExecutor(3) as ex: check(list(ex.map(lambda _: sdk.shard_generate(ids, 6, id="s0"), range(3))) == [want] * 3, "a shard whose stages were evicted is loaded again, same tokens")
+    for i in range(5): sdk.shard_unload(f"s{i}")
+
+
 def main():
     root = tempfile.mkdtemp(prefix="moregpu-wide-")
     try:
@@ -97,7 +142,7 @@ def main():
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         port, admin, procs, workers = start(root, httpd.server_address[1])
         sdk = MoreGPU(f"http://127.0.0.1:{port}", admin, timeout=90)
-        tensors(sdk); models(sdk, root, admin, port); batching(sdk, root, procs)
+        tensors(sdk); models(sdk, root, admin, port); batching(sdk, root, procs); streaming(sdk, root); shard_eviction(sdk); spread(sdk); kept_tensors(sdk); sdk.retries = 4
 
         print("\n== a worker dies during a tensor program ==")
         ids = [w["id"] for w in sdk.workers()]; idle = next(p for n, p in procs.items() if n in ids[0]); idle.send_signal(signal.SIGSTOP)

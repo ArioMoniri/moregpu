@@ -82,7 +82,57 @@ def sweep(dev, limit=6):
                     else: bad.append((op, str(dt), "different result: " + ", ".join(gap(g, w) for g, w in zip(got, want))))
                 except Exception as e:
                     bad.append((op, str(dt), f"{type(e).__name__}: {str(e)[:160]}"))
+    for op, args, kw in extra_samples():
+        fn = to._resolve(op)
+        torch.manual_seed(0); want = fn(*args, **kw); seen.add(op); inputs = {}
+        try:
+            got = to.run({"inputs": inputs, "steps": [{"op": op, "args": pack(list(args), inputs), "kw": {k: pack(v, inputs) for k, v in kw.items()}, "out": "r"}], "outputs": ["r"], "seed": 0}, dev)["outputs"]["r"]
+            got = [to.decode(x) for x in (got if isinstance(got, list) else [got])]; want = list(want) if isinstance(want, (tuple, list)) else [want]
+            loose = op in MANY_ANSWERS_EXTRA or dev != "cpu" and op in RANDOM_EXTRA
+            if len(got) == len(want) and all(g.shape == w.shape if loose else close(g, w, 1e-5 if dev == "cpu" else 2e-3) for g, w in zip(got, want)): ok += 1
+            else: bad.append((op, "extra", "different result: " + ", ".join(gap(g, w) for g, w in zip(got, want))))
+        except Exception as e: bad.append((op, "extra", f"{type(e).__name__}: {str(e)[:160]}"))
     return ok, bad, seen
+
+
+RANDOM_EXTRA = {"rand", "randn", "randint", "randperm", "F.gumbel_softmax"}
+MANY_ANSWERS_EXTRA = {"svd_lowrank", "pca_lowrank"}
+
+
+def extra_samples():
+    """Operations PyTorch's op_db has no sample for: aliases, factories, windows and a few others."""
+    r = torch.Generator().manual_seed(0); x = torch.randn(4, 6, generator=r); p = x.abs() + 0.5; img = torch.randn(2, 8, 4, 6, generator=r); i = torch.tensor([[0, 2], [3, 1]])
+    for op in ("F.sigmoid", "F.tanh", "relu", "special.expit", "special.gammaln", "special.i0", "special.psi"): yield op, (p,), {}
+    for op in ("F.softmax", "F.log_softmax", "special.logsumexp"): yield op, (x,), {"dim": -1}
+    yield "F.gumbel_softmax", (x,), {"dim": -1}
+    yield "F.embedding", (i, x), {}
+    yield "F.fold", (torch.randn(1, 12, 9, generator=r),), {"output_size": [4, 4], "kernel_size": 2}
+    yield "F.affine_grid", (torch.randn(2, 2, 3, generator=r), [2, 3, 4, 5]), {"align_corners": False}
+    yield "T.to", (x, torch.float64), {}
+    yield "T.type_as", (x, torch.ones(1, dtype=torch.float64)), {}
+    yield "concat", ([x, x],), {"dim": 1}
+    yield "einsum", ("ij,kj->ik", x, x), {}
+    yield "linalg.matrix_exp", (x[:, :4],), {}
+    yield "channel_shuffle", (img, 4), {}
+    yield "pixel_shuffle", (img, 2), {}
+    yield "pixel_unshuffle", (img, 2), {}
+    yield "moveaxis", (img, 1, -1), {}
+    for op in ("swapaxes", "swapdims"): yield op, (img, 0, 2), {}
+    yield "vander", (x[0],), {}
+    yield "where", (x > 0, x, p), {}
+    yield "fix", (x * 3,), {}
+    for op in ("polygamma", "special.polygamma"): yield op, (1, p), {}
+    yield "special.multigammaln", (p + 3, 2), {}
+    for op in ("special.gammainc", "special.gammaincc"): yield op, (p, p.flip(0)), {}
+    yield "svd_lowrank", (x,), {"q": 3}
+    yield "pca_lowrank", (x,), {"q": 3}
+    for op in ("eye", "randperm", "fft.fftfreq", "fft.rfftfreq", "bartlett_window", "blackman_window", "hamming_window", "hann_window", "kaiser_window"): yield op, (9,), {}
+    for op in ("ones", "zeros", "rand", "randn"): yield op, ([3, 4],), {}
+    yield "full", ([2, 3], 1.5), {}
+    yield "randint", (0, 9, [3, 4]), {}
+    for op in ("tril_indices", "triu_indices"): yield op, (4, 5), {}
+    for w in ("bartlett", "blackman", "cosine", "exponential", "gaussian", "hamming", "hann", "kaiser", "nuttall", "general_hamming"): yield f"signal.windows.{w}", (8,), {}
+    yield "signal.windows.general_cosine", (8,), {"a": [0.5, 0.3, 0.2]}
 
 
 if __name__ == "__main__":
@@ -91,5 +141,5 @@ if __name__ == "__main__":
     names = sorted({b[0] for b in bad})
     for b in {b[:2]: b for b in bad}.values(): print("  differs:", *b)
     print(f"[{'FAIL' if bad else 'PASS'}] op sweep on {dev}: {ok} calls over {len(seen)} operations match the CPU; {len(names)} operations do not")
-    print("  not in PyTorch's samples:", " ".join(sorted(to.OPS - seen)))
-    sys.exit(1 if bad else 0)
+    if to.OPS - seen: print("[FAIL] no sample for:", " ".join(sorted(to.OPS - seen)))
+    sys.exit(1 if bad or to.OPS - seen else 0)

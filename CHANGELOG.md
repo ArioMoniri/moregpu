@@ -18,10 +18,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   SDK `infer`. Code from the hub never runs.
 - **Tensor programs.** `POST /tensor` and SDK `pool.torch()` run a graph of PyTorch operations (nearly 500, 12 dtypes, gradients) on a
   worker in one round trip. See [docs/TENSORS_AND_MODELS.md](docs/TENSORS_AND_MODELS.md).
-- **Request batching** (`MOREGPU_BATCH=N`, off by default): text requests that arrive while a worker is busy are decoded together.
+- **Continuous batching** (`MOREGPU_BATCH=N`, off by default): text and chat requests join a batch that is already decoding, and
+  leave it when they are done.
+- **Streaming**: `/model/chat` with `stream: true`, `/v1/audio/transcriptions` with `stream=true`; SDK `chat(on_text=…)` and
+  `transcribe(on_text=…)`.
+- **Kept tensors and split programs**: `t(x).keep()` leaves a tensor on the worker for later programs; `pool.torch().map(f, x)` runs
+  pieces of `x` on all workers at once.
+- A shard stage that a worker evicted is loaded again when it is needed, instead of failing the request.
 - `dtype: "bf16"` for `/model/load`. The GPU worker exits, so that it is restarted, when CUDA loses its context.
 - **Replicas.** `replicas: N` holds a model on N workers; requests go to the cheapest one and move to another if a worker dies.
-  An opt-in prefix cache (`MOREGPU_PREFIX_CACHE`) reuses shared prompt prefixes, and routing prefers the worker that has them.
+  An opt-in prefix cache (`MOREGPU_PREFIX_CACHE`, `MOREGPU_PREFIX_CACHE_CPU`) reuses shared prompt prefixes, and routing prefers the worker that has them.
 - **Memory-weighted sharding.** `/model/shard {"placement":"memory"}` splits layers by each worker's free memory.
 - **Kubernetes** manifests, a worker image, pod tests in CI and a self-cleaning AWS GPU test. See [docs/DEPLOY.md](docs/DEPLOY.md).
 - Roadmap, definition of done and testing approach: [docs/PLAN.md](docs/PLAN.md). Lint now runs in CI.

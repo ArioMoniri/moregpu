@@ -46,7 +46,11 @@ pool.transcribe(wav)["text"]
 | `GET /v1/models` | | loaded models, their task and replica count |
 
 Differences from OpenAI: audio in is **WAV only**; audio out defaults to WAV, and asking for `mp3` is an error, because there is
-no encoder; there is no `voice` choice; nothing streams. Long recordings are cut near quiet points into windows the model can take.
+no encoder; there is no `voice` choice; speech is returned whole, not streamed. Long recordings are cut near quiet points into windows the model can take.
+
+With the form field `stream=true` a transcription arrives as server-sent events, `transcript.text.delta` while the model works and
+`transcript.text.done` with the whole text at the end (SDK: `pool.transcribe(wav, on_text=print)`). The recording itself is still sent
+in one piece first. CTC models such as wav2vec 2.0 report once per window of audio, Whisper word by word.
 
 ## World models
 
@@ -92,12 +96,14 @@ lowest: the shape of [Dynamo's KV-aware router](https://docs.nvidia.com/dynamo/v
 worker dies or has evicted the model, the request moves to another replica.
 
 `MOREGPU_PREFIX_CACHE=N` on a worker keeps the attention state of the last N prompts, so a prompt that starts the same way skips
-that part. It is off by default because it uses GPU memory. Output is identical with it on or off; that is tested.
+that part. It is off by default because it uses GPU memory. `MOREGPU_PREFIX_CACHE_CPU=M` moves up to M older ones to main memory
+instead of dropping them. In fp32 the output is identical with it on or off; that is tested.
 
 | Setting | Where | Default |
 |---|---|---|
 | `MOREGPU_MAX_RESIDENT_MODELS` | worker | 2, across all tasks; the oldest is evicted |
 | `MOREGPU_PREFIX_CACHE` | worker | 0 (off) |
+| `MOREGPU_PREFIX_CACHE_CPU` | worker | 0 (off); needs the one above |
 | `MOREGPU_ROUTE_OVERLAP_WEIGHT` | coordinator | 1; 0 routes on load alone |
 | `MOREGPU_MAX_AUDIO_BYTES` | coordinator | 256 MiB |
 

@@ -60,7 +60,7 @@ Run workers only on machines you own or are explicitly authorized to use. Runnin
 - apps/worker/worker.ts — worker agent (GPU/CPU, adaptive throttle, outbound WS, seal/compute)
 - scripts/install.sh, scripts/install.ps1 — one-liner installers (+ MOREGPU_SERVICE)
 - packages/ — tested TypeScript libraries (gpu, runtime, scheduler, coordinator, transport, protocol, integrity, crypto)
-- docs/TENSORS_AND_MODELS.md — tensor programs, any Transformers model, embeddings, batching
+- docs/TENSORS_AND_MODELS.md — tensor programs, any Transformers model, embeddings, continuous batching, streaming chat
 - docs/SPEECH_AND_WORLD_MODELS.md, docs/DEPLOY.md, docs/PLAN.md — speech/world models, Kubernetes, roadmap + definition of done
 - docs/ADMIN.md — admin & operations guide
 - ACCEPTABLE_USE.md, CODE_OF_CONDUCT.md, SECURITY.md — governance

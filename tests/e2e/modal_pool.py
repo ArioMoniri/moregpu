@@ -98,6 +98,8 @@ def main():
         want = golden.dispatch("stt", {"id": "stt", "audio": base64.b64encode(wav).decode()})
         got = sdk.transcribe(wav, verbose=True)
         check(got["text"] == want["text"] and abs(got["duration"] - want["duration_s"]) < 1e-3, "transcription == running the model directly")
+        pieces = []; streamed = sdk.transcribe(wav, on_text=pieces.append)["text"]
+        check(streamed == want["text"] and want["text"].startswith("".join(pieces)), f"streamed transcription ({len(pieces)} pieces) ends in the same text")
         check(sdk.speech("hello pool", seed=3) == wav, "SDK speech() returns the same WAV")
         try: sdk.transcribe(b"not audio"); check(False, "bad audio is an error")
         except urllib.error.HTTPError as e: check(e.code == 502 and "error" in json.loads(e.read()), "bad audio is a clean error, worker stays up")

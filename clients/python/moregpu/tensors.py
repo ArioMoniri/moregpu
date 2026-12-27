@@ -8,11 +8,15 @@
     loss = t.F.cross_entropy(x @ w, labels)
     value, (dw,) = loss.backward(w)            # gradients, computed on the worker
 
+    w = t(w_numpy).keep()                      # stays on the worker after the first run, so it is sent once
+    y = pool.torch().map(f, big_x)             # f(t, part) for parts of big_x, on all workers at once
+
 Any operation listed in docs/TENSORS_AND_MODELS.md works: t.matmul, t.linalg.svd, t.fft.rfft, x.view(…), x[:, 1:].
 Needs numpy, which the rest of the SDK does not.
 """
 from __future__ import annotations
-import base64
+import base64, urllib.error
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import numpy as np
@@ -46,7 +50,7 @@ class Tensor:
 
     def __init__(self, t: "Torch", parents: tuple = (), step: dict | None = None, data: Any = None):
         self._t, self._parents, self._step, self._data = t, parents, step, data
-        self._name = f"t{t._next()}"
+        self._name = f"t{t._next()}"; self._keep = False; self._kept: str | None = None
 
     def __getattr__(self, name: str):
         if name.startswith("_"): raise AttributeError(name)
@@ -62,6 +66,19 @@ class Tensor:
 
     def numpy(self) -> np.ndarray: return self._t.run(self)[0]
     def item(self): return self.numpy().item()
+
+    def keep(self) -> "Tensor":
+        """Leave this tensor on the worker once a program has computed it; later programs of the same pool.torch() use it there
+        instead of sending or computing it again. If the worker is lost or needs the room, it is sent or computed again."""
+        self._keep = True; return self
+
+    def free(self) -> None:
+        """Stop keeping it, and release it on the worker."""
+        h, self._keep, self._kept = self._kept, False, None
+        if h:
+            try: self._t._pool._req("/tensor", "POST", {"steps": [], "outputs": [], "free": [h]})
+            except urllib.error.HTTPError as e:
+                if e.code != 410: raise  # 410: that worker is gone, and the tensor with it
 
     def backward(self, *wrt: "Tensor") -> tuple[np.ndarray, list[np.ndarray]]:
         """(this one-element tensor's value, its gradient for each given input tensor)."""
@@ -94,6 +111,7 @@ class Torch:
 
     def __init__(self, pool: Any, worker: str | None = None, seed: int | None = None):
         self._pool, self._worker, self._seed, self._count = pool, worker, seed, 0
+        self._home: str | None = None  # the worker that holds this program's kept tensors
         for d in ("float16", "bfloat16", "float32", "float64", "complex64", "complex128", "int8", "int16", "int32", "int64", "uint8", "bool"):
             setattr(self, d, dtype(d))
         self.F, self.linalg, self.fft, self.special, self.signal = (_Space(self, p + ".") for p in ("F", "linalg", "fft", "special", "signal"))
@@ -132,11 +150,41 @@ class Torch:
         """Compute several tensors in one round trip."""
         return self._run(list(tensors))
 
+    def map(self, fn, *arrays: Any, parts: int | None = None):
+        """Split the arrays along their first dimension, run fn(t, *parts) for each piece as its own program, and join the results.
+        The programs run at the same time, on different workers when there are several. fn returns a tensor or a tuple of tensors."""
+        arrays = tuple(np.asarray(a) for a in arrays)
+        if not arrays or len({len(a) for a in arrays}) != 1: raise ValueError("map needs arrays with the same first dimension")
+        n = max(1, min(parts or len(self._pool.workers()), len(arrays[0])))
+
+        def one(piece):
+            t = Torch(self._pool, self._worker, self._seed); r = fn(t, *(t(a) for a in piece))
+            return t.run(*r) if isinstance(r, (tuple, list)) else t.run(r)
+        with ThreadPoolExecutor(n) as ex: out = list(ex.map(one, zip(*(np.array_split(a, n) for a in arrays))))
+        joined = [np.concatenate(x) for x in zip(*out)]
+        return joined[0] if len(joined) == 1 else joined
+
     def _run(self, want: list[Tensor], grad: tuple | None = None):
-        inputs, steps, done, stack = {}, [], set(), [(x, False) for x in reversed(want)]
+        used: list[Tensor] = []
+        try: return self._send(want, grad, used)
+        except urllib.error.HTTPError as e:
+            if not used or e.code != 410: raise
+        self._home = None  # what we kept is gone: send or compute it again, on whichever worker is there
+        seen: set = set(); todo = list(used)
+        while todo:  # …and what it was computed from may be gone as well
+            x = todo.pop()
+            if id(x) not in seen: seen.add(id(x)); x._kept = None; todo.extend(x._parents)
+        return self._send(want, grad, [])
+
+    def _send(self, want: list[Tensor], grad: tuple | None, used: list):
+        inputs, steps, done, keep, stack = {}, [], set(), [], [(x, False) for x in reversed(want)]
         while stack:  # iterative, so a long program cannot hit the recursion limit
             x, ready = stack.pop()
             key = x._name if x._step is None else id(x._step)
+            if x._keep and not any(u is x for u in used):  # "in" would record a comparison
+                used.append(x)
+                if x._kept is None: keep.append(x)
+            if x._kept: inputs[x._name] = {"kept": x._kept}; continue
             if key in done: continue
             if x._step is None: inputs[x._name] = encode(x._data); done.add(key)
             elif ready:
@@ -145,12 +193,16 @@ class Torch:
             else: stack.append((x, True)); stack.extend((p, False) for p in x._parents)
         body: dict[str, Any] = {"inputs": inputs, "steps": steps, "outputs": [w._name for w in want]}
         if self._seed is not None: body["seed"] = self._seed
-        if self._worker: body["worker"] = self._worker
+        if keep: body["keep"] = [x._name for x in keep]
+        if self._worker or keep and self._home: body["worker"] = self._worker or self._home
         if grad:
             of, wrt = grad
             for w in wrt:
                 if w._step is not None or w._name not in inputs: raise ValueError("gradients are for uploaded tensors that this value depends on")
             body["grad"] = {"of": of._name, "wrt": [w._name for w in wrt]}
-        r = self._pool._req("/tensor", "POST", body)["outputs"]
+        r = self._pool._req("/tensor", "POST", body)
+        for x in keep: x._kept = r["kept"][x._name]
+        if keep: self._home = r["worker"]
+        r = r["outputs"]
         out = [[decode(v) for v in r[w._name]] if isinstance(r[w._name], list) else decode(r[w._name]) for w in want]
         return (out[0], [decode(r[f"grad:{w._name}"]) for w in grad[1]]) if grad else out

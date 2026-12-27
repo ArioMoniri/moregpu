@@ -14,7 +14,7 @@ for an operation that returns several tensors. JSON has no slices, so arguments 
 {"ellipsis": true}, {"dtype": "float16"}, {"num": "inf"|"-inf"|"nan"} and {"complex": [re, im]}.
 """
 from __future__ import annotations
-import base64, math, os, re, time
+import base64, math, os, re, secrets, time
 
 import numpy as np
 import torch
@@ -198,6 +198,28 @@ def _guard_size(op, fn, args, kw, live):
     if live + need > MAX_BYTES: raise ValueError(f"{op}: the program would hold {(live + need) / 2**30:.1f} GiB, over the {MAX_BYTES / 2**30:.1f} GiB cap (MOREGPU_TENSOR_MAX_BYTES)")
 
 
+# Tensors a program asked to keep for the next one: handle → tensor, least recently used first.
+KEPT: dict = {}
+MAX_KEPT = int(os.environ.get("MOREGPU_TENSOR_KEEP_BYTES", str(2 * 1024 ** 3)))
+
+
+def _keep(t) -> str:
+    if not torch.is_tensor(t): raise ValueError("only a tensor can be kept")
+    t = t.detach().resolve_conj().resolve_neg().clone()
+    if _bytes(t) > MAX_KEPT: raise ValueError(f"a tensor of {_bytes(t) / 2**30:.2f} GiB is over the {MAX_KEPT / 2**30:.2f} GiB a worker keeps (MOREGPU_TENSOR_KEEP_BYTES)")
+    while KEPT and _bytes(KEPT) + _bytes(t) > MAX_KEPT: KEPT.pop(next(iter(KEPT)))
+    h = secrets.token_hex(8); KEPT[h] = t
+    return h
+
+
+def _input(d: dict, dev: str):
+    if "kept" not in d: return decode(d, dev)
+    h = str(d["kept"])
+    if h not in KEPT: raise LookupError(f"kept tensor {h} is not on this worker any more")
+    KEPT[h] = KEPT.pop(h)
+    return KEPT[h].detach()  # a new tensor object, so asking for its gradient leaves the kept one alone
+
+
 def _call(fn, args, kw, dev):
     """Run one operation; if the GPU has no kernel for it (or for this dtype), run it on the CPU. Results end up on `dev`."""
     try: r = fn(*args, **kw)
@@ -220,17 +242,19 @@ def _run(p: dict, dev: str) -> dict:
     steps, outputs, grad = p.get("steps"), p.get("outputs"), p.get("grad") or {}
     if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps): raise ValueError("a program needs steps: [{op, args, out}]")
     if len(steps) > MAX_STEPS: raise ValueError(f"a program may have at most {MAX_STEPS} steps")
-    if not isinstance(outputs, list) or not (outputs or grad): raise ValueError("a program needs outputs: [names]")
+    keeps = p.get("keep") or []
+    if not isinstance(outputs, list) or not isinstance(keeps, list) or not (outputs or grad or keeps or p.get("free")): raise ValueError("a program needs outputs: [names]")
     inputs = p.get("inputs") or {}
     if sum(len(str(d.get("data") or "")) if isinstance(d, dict) else 0 for d in inputs.values()) * 3 // 4 > MAX_BYTES: raise ValueError("inputs are over MOREGPU_TENSOR_MAX_BYTES")
     t0 = time.perf_counter()
-    env = {k: decode(d, dev) for k, d in inputs.items()}
+    for h in p.get("free") or []: KEPT.pop(str(h), None)
+    env = {k: _input(d, dev) for k, d in inputs.items()}
     wrt = list(grad.get("wrt") or [])
     for k in wrt:
         if k not in env: raise ValueError(f"grad.wrt names {k!r}, which is not an input")
         env[k].requires_grad_(True)
     leaves = {k: env[k] for k in wrt}
-    keep = set(outputs) | ({grad.get("of")} if grad else set())
+    keep = set(outputs) | set(keeps) | ({grad.get("of")} if grad else set())
     last: dict = {}  # name → last step that reads it, so memory is released as early as possible
 
     def refs(v):
@@ -275,4 +299,8 @@ def _run(p: dict, dev: str) -> dict:
             if not of.requires_grad: raise ValueError("grad.of does not depend on any grad.wrt input through differentiable operations")
             for (k, x), g in zip(leaves.items(), torch.autograd.grad(of.sum(), list(leaves.values()), allow_unused=True)):
                 res[f"grad:{k}"] = encode(torch.zeros_like(x) if g is None else g)
-    return {"ok": True, "outputs": res, "ms": (time.perf_counter() - t0) * 1000}
+    kept = {}
+    for k in keeps:
+        if k not in env: raise ValueError(f"{k!r} was never computed, so it cannot be kept")
+        kept[k] = _keep(env[k])
+    return {"ok": True, "outputs": res, **({"kept": kept} if keeps else {}), "ms": (time.perf_counter() - t0) * 1000}

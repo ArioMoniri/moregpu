@@ -269,16 +269,41 @@ class MoreGPU:
 
     # ---- speech and world models (load them with model_load(..., task="stt" | "tts" | "world")) ----
     def transcribe(self, wav: bytes, id: str | None = None, language: str | None = None,
-                   translate: bool = False, verbose: bool = False) -> dict:
-        """Speech → text for a WAV file's bytes: {text}, plus {duration, segments} when verbose."""
+                   translate: bool = False, verbose: bool = False, on_text=None) -> dict:
+        """Speech → text for a WAV file's bytes: {text}, plus {duration, segments} when verbose.
+        on_text(piece) → called with each new piece of text while the model is still listening (then verbose is ignored)."""
         import uuid
-        fields = {"response_format": "verbose_json" if verbose else "json", "model": id, "language": language}
+        fields = {"response_format": "verbose_json" if verbose else "json", "model": id, "language": language, "stream": "true" if on_text else None}
         mark = uuid.uuid4().hex
         parts = [f'--{mark}\r\ncontent-disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode() for k, v in fields.items() if v]
         parts += [f'--{mark}\r\ncontent-disposition: form-data; name="file"; filename="audio.wav"\r\ncontent-type: audio/wav\r\n\r\n'.encode(),
                   wav, f"\r\n--{mark}--\r\n".encode()]
         path = "/v1/audio/translations" if translate else "/v1/audio/transcriptions"
-        return json.loads(self._raw(path, b"".join(parts), f"multipart/form-data; boundary={mark}"))
+        body, kind = b"".join(parts), f"multipart/form-data; boundary={mark}"
+        if on_text is None: return json.loads(self._raw(path, body, kind))
+        return {"text": self._events(path, body, kind, on_text)["text"]}
+
+    def chat(self, prompt: str, id: str | None = None, max_new_tokens: int = 96, *, on_text=None, do_sample: bool = False,
+             temperature: float | None = None, top_p: float | None = None) -> dict:
+        """Text → {text, n, worker, …} from a resident text model. on_text(piece) → called with each new piece while it is written."""
+        body = {k: v for k, v in {"id": id, "prompt": prompt, "max_new_tokens": max_new_tokens, "do_sample": do_sample, "temperature": temperature,
+                                  "top_p": top_p, "stream": bool(on_text)}.items() if v is not None}
+        if on_text is None: return self._req("/model/chat", "POST", body)
+        return self._events("/model/chat", json.dumps(body).encode(), "application/json", on_text)
+
+    def _events(self, path: str, data: bytes, kind: str, on_text) -> dict:
+        """POST and read server-sent events; returns the closing event."""
+        req = urllib.request.Request(self.base + path, data=data, method="POST", headers={"content-type": kind, "authorization": f"Bearer {self.token}"})
+        last = None
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            for line in r:
+                if not line.startswith(b"data: ") or line.strip() == b"data: [DONE]": continue
+                e = json.loads(line[6:])
+                if "error" in e: raise RuntimeError(e["error"]["message"] if isinstance(e["error"], dict) else e["error"])
+                if "delta" in e: on_text(e["delta"])
+                else: last = e
+        if last is None: raise ConnectionError("the answer was cut off")
+        return last
 
     def speech(self, text: str, id: str | None = None, speed: float = 1.0, seed: int = 0) -> bytes:
         """Text → speech; returns the bytes of a WAV file."""

@@ -225,6 +225,12 @@ except ImportError as e:
     if e.name != "tensor_ops": raise
     _tensor_ops = None
 
+try:
+    import batching as _batching  # continuous batching and the prefix cache; optional in the same way
+except ImportError as e:
+    if e.name != "batching": raise
+    _batching = None
+
 def _caps() -> list:
     return (["kernel", "shard", "shardEnds", "resident", "train"] + (list(_modalities.TASKS) if _modalities else [])
             + (["tensor"] if _tensor_ops else [])
@@ -518,6 +524,7 @@ _TOKS: dict = {}  # model_id -> tokenizer (cached, for text↔text chat)
 
 def _drop_model(mid) -> bool:
     """Forget a resident model of any kind and everything cached for it."""
+    if mid in ENGINES: ENGINES.pop(mid).finish()  # requests already decoding get their answer first
     held = MODELS.pop(mid, None) is not None
     MODEL_NAMES.pop(mid, None); _TOKS.pop(mid, None); _PREFIX.pop(mid, None)
     if MODAL: held = MODAL.unload(mid) or held
@@ -542,36 +549,31 @@ def modal_load(cfg: dict, src=None, local=False) -> dict:
 
 # PREFIX CACHE (opt-in: MOREGPU_PREFIX_CACHE=N keeps the KV of the last N prompts per model). A request that shares a
 # leading run of tokens with a kept prompt (a system prompt, the previous chat turn) skips prefilling that part. The
-# coordinator's router sends a request to the replica most likely to hold its prefix.
-PREFIX_CACHE = max(0, int(os.environ.get("MOREGPU_PREFIX_CACHE", "0")))
-_PREFIX: dict = {}  # model_id -> [(token ids whose KV is held, DynamicCache)], most-recent last
+# coordinator's router sends a request to the replica most likely to hold its prefix. MOREGPU_PREFIX_CACHE_CPU=M keeps M
+# more in main memory: copying a prefix back is much cheaper than computing it again.
+PREFIX_CACHE = max(0, int(os.environ.get("MOREGPU_PREFIX_CACHE", "0"))) if _batching else 0
+PREFIX_CPU = max(0, int(os.environ.get("MOREGPU_PREFIX_CACHE_CPU", "0")))
+_PREFIX: dict = {}  # model_id -> [(token ids whose KV is held, [(keys, values) per layer])], most-recent last
 
 def _prefix_take(mid, ids: list):
-    """Longest cached prefix of `ids` as a DynamicCache this request may extend, and its length. The kept entry is
-    copied, not consumed, so prompts that merely share a system prompt do not evict each other's tails."""
-    import copy
+    """Longest cached prefix of `ids` as a cache this request may extend, and its length. Kept entries stay: extending a
+    cache allocates new tensors, so prompts that merely share a system prompt do not evict each other's tails."""
     best, entry = 0, None
-    for toks, cache in _PREFIX.get(mid, []):
+    for toks, kvs in _PREFIX.get(mid, []):
         n = 0
         for a, b in zip(toks, ids[:-1]):  # at least one token must still run to produce logits
             if a != b: break
             n += 1
-        if n > best: best, entry = n, cache
+        if n > best: best, entry = n, kvs
     if entry is None: return None, 0
-    c = copy.deepcopy(entry)
-    if c.get_seq_length() > best: c.crop(best - c.get_seq_length())  # negative = drop that many (transformers 4 and 5)
-    return c, best
+    return _batching.cache_from([(k[:, :, :best].to(DEV), v[:, :, :best].to(DEV)) for k, v in entry]), best
 
-def _prefix_keep(mid, toks: list, cache) -> None:
-    kept = [e for e in _PREFIX.get(mid, []) if e[0] != toks[:len(e[0])]]  # the new entry supersedes its own prefixes
-    _PREFIX[mid] = (kept + [(toks, cache)])[-PREFIX_CACHE:]
+def _prefix_keep(mid, toks: list, kvs: list) -> None:
+    kept = [e for e in _PREFIX.get(mid, []) if e[0] != toks[:len(e[0])]] + [(toks, kvs)]  # the new entry supersedes its own prefixes
+    spill, near = kept[:-PREFIX_CACHE][-PREFIX_CPU:] if PREFIX_CPU else [], kept[-PREFIX_CACHE:]
+    _PREFIX[mid] = [(t, [(k.cpu(), v.cpu()) for k, v in e]) for t, e in spill] + near
 
-def _prefix_ok(model) -> bool:
-    """Only plain full-attention KV caches can be cut at an arbitrary token (no sliding-window or recurrent state)."""
-    c = model.config
-    if getattr(c, "model_type", "") not in ("gpt2", "llama", "mistral", "qwen2", "qwen3"): return False
-    if getattr(c, "sliding_window", None) and getattr(c, "use_sliding_window", True): return False
-    return set(getattr(c, "layer_types", None) or ["full_attention"]) == {"full_attention"}
+def _prefix_ok(model) -> bool: return _batching is not None and _batching.supports(model)
 
 def _err(e: BaseException) -> str:
     """Error text for the caller, with the root cause: libraries wrap a rate limit or DNS failure in "check your connection"."""
@@ -757,24 +759,27 @@ def model_generate(payload: dict) -> dict:
         kw["pad_token_id"] = eos[0] if isinstance(eos, (list, tuple)) else eos
     t0 = time.perf_counter(); reused = 0
     if PREFIX_CACHE and _prefix_ok(model):
-        from transformers import DynamicCache
         cache, reused = _prefix_take(mid, payload["input_ids"])
-        kw["past_key_values"] = cache if cache is not None else DynamicCache()
+        kw["past_key_values"] = cache if cache is not None else _batching.cache_from([])
     with torch.no_grad():
         out = model.generate(ids, **kw)
     if "past_key_values" in kw:
         c = kw["past_key_values"]
-        _prefix_keep(mid, out[0, :c.get_seq_length()].tolist(), c)
+        _prefix_keep(mid, out[0, :c.get_seq_length()].tolist(), _batching.cache_tensors(c))
     if DEV == "mps": torch.mps.synchronize()
     elif DEV == "cuda": torch.cuda.synchronize()
     new = out[0, ids.shape[1]:].tolist()
     return {"ok": True, "tokens": new, "n": len(new), "prefix_reused": reused, "ms": (time.perf_counter() - t0) * 1000}
 
-# REQUEST BATCHING (MOREGPU_BATCH=N, default 1 = off). While the compute thread is busy, `generate` requests queue up; the
-# next turn takes up to N waiting for the same model and decodes them together. Greedy decoding with left padding gives each
-# request the tokens it would get alone, up to floating-point rounding (batched kernels may break a near-tie differently).
+# REQUEST BATCHING (MOREGPU_BATCH=N, default 1 = off). Up to N text requests per model decode together. Models with a plain
+# full-attention cache use batching.py, where a request joins a batch that is already running. For the others `generate`
+# requests that queued up while the compute thread was busy are decoded as one batch, and chats run one by one.
 MAX_BATCH = max(1, int(os.environ.get("MOREGPU_BATCH", "1")))
-_WAITING: list = []  # [(payload, concurrent Future)]
+BATCH_TURN_S = 0.25  # how long batches decode before other work on the compute thread gets a turn
+_WAITING: list = []  # [(op, payload, concurrent Future)]
+ENGINES: dict = {}   # model id → batching.Engine with requests in it
+_LAST_TURN: dict = {}  # model id → when it last had a turn
+_SCHEDULED = [False]  # is a turn already queued on the compute thread?
 _WAIT_LOCK = threading.Lock()
 
 def generate_batch(payloads: list) -> list:
@@ -812,26 +817,107 @@ def generate_batch(payloads: list) -> list:
         out[i] = {"ok": True, "tokens": toks[:cut], "n": cut, "prefix_reused": 0, "ms": ms, "batched": len(rows)}
     return out
 
-def _drain_generate() -> None:
-    """Runs on the compute thread, once per queued request; a turn whose request was already taken does nothing."""
-    with _WAIT_LOCK:
-        if not _WAITING: return
-        mid = _WAITING[0][0].get("id")
-        take = [w for w in _WAITING if w[0].get("id") == mid][:MAX_BATCH]
-        for w in take: _WAITING.remove(w)
-    try: results = _paced(generate_batch, ([w[0] for w in take],), _CEIL[0])
-    except BaseException as e: results = [e] * len(take)
-    if any(isinstance(r, RuntimeError) and "out of memory" in str(r).lower() for r in results): _PREFIX.clear(); _empty_cache()
-    for (_, fut), r in zip(take, results):
-        if not fut.set_running_or_notify_cancel(): continue
-        if isinstance(r, BaseException): fut.set_exception(r)
-        else: fut.set_result(r)
+def _abort_engines(e) -> None:
+    while ENGINES: ENGINES.popitem()[1].abort(e)
 
-def submit_generate(payload: dict):
-    fut = Future()
-    with _WAIT_LOCK: _WAITING.append((payload, fut))
+def _settle(fut, r) -> None:
+    if fut.done() or not fut.running() and not fut.set_running_or_notify_cancel(): return
+    fut.set_exception(r) if isinstance(r, BaseException) else fut.set_result(r)
+
+def _engine_row(mid, model, op, p, fut):
+    """One waiting request as a row for the engine. Raises if the request is not valid."""
+    n = max(1, min(int(p.get("max_new_tokens", 96 if op == "chat" else 16)), 1024)); show = p.get("_partial"); on = None
+    if op == "chat":
+        ids = _chat_ids(mid, p); sample = bool(p.get("do_sample")); tk = _TOKS[mid]
+        procs = _batching.processors(model, sample, float(p.get("temperature") or 0.7), float(p.get("top_p") or 0.9))
+        if show: on = _throttled(lambda toks: show(tk.decode(toks, skip_special_tokens=True)))
+    else: ids, sample, procs = list(p["input_ids"]), False, ()
+    if not ids: raise ValueError("input_ids must not be empty")
+    _check_ids(getattr(model.config, "vocab_size", 1 << 30), ids); _check_ctx(model, len(ids), extra=n)
+
+    def done(r):
+        if DEV == "cuda": torch.cuda.synchronize()
+        res = {"ok": True, "n": len(r.toks), "prefix_reused": r.reused, "batched": r.batched, "ms": (time.perf_counter() - r.t0) * 1000}
+        _settle(fut, {**res, "text": _TOKS[mid].decode(r.toks, skip_special_tokens=True)} if op == "chat" else {**res, "tokens": r.toks})
+    return _batching.Row(ids, n, done, lambda e: _settle(fut, e), procs, sample, on)
+
+def _engine_turn(mid, model) -> None:
+    engine = ENGINES.get(mid)
+    if engine is None:
+        keep = PREFIX_CACHE > 0
+        engine = ENGINES[mid] = _batching.Engine(model, DEV, MAX_BATCH, (lambda ids: _prefix_take(mid, ids)) if keep else None,
+                                                 (lambda toks, kvs: _prefix_keep(mid, toks, kvs)) if keep else None)
+
+    def more(places):
+        rows = []
+        for op, p, fut in _take(mid, places):
+            try: rows.append(_engine_row(mid, model, op, p, fut))
+            except Exception as e: _settle(fut, e)
+        return rows
+    MODELS[mid] = MODELS.pop(mid)  # most recently used
+    try: engine.run(BATCH_TURN_S, more)
+    except BaseException as e:
+        engine.abort(e); raise
+    finally:
+        if not engine.rows: ENGINES.pop(mid, None)
+
+def _take(mid, places: int, op=None) -> list:
+    with _WAIT_LOCK:
+        got = [w for w in _WAITING if w[1].get("id") == mid and op in (None, w[0])][:max(0, places)]
+        for w in got: _WAITING.remove(w)
+    return got
+
+def _drain_generate() -> None:
+    """One turn on the compute thread for the model that has waited longest; queues the next turn while there is work."""
+    with _WAIT_LOCK:
+        _SCHEDULED[0] = False
+        todo = {*ENGINES, *(w[1].get("id") for w in _WAITING)}
+    if not todo: return
+    mid = min(todo, key=lambda m: _LAST_TURN.get(m, 0.0)); _LAST_TURN[mid] = time.monotonic(); model = MODELS.get(mid); took = []
+    try:
+        if model is None: took = _take(mid, len(_WAITING)); raise RuntimeError(f"model {mid} not loaded — call /model/load first")
+        if _prefix_ok(model) and _batching.plain_generation(model): _paced(_engine_turn, (mid, model), _CEIL[0])
+        elif took := _take(mid, 1, "chat"): _settle(took[0][2], _paced(model_chat, (took[0][1],), _CEIL[0]))
+        else:
+            took = _take(mid, MAX_BATCH, "generate"); results = _paced(generate_batch, ([w[1] for w in took],), _CEIL[0])
+            if any(isinstance(r, RuntimeError) and "out of memory" in str(r).lower() for r in results): _PREFIX.clear(); _empty_cache()
+            for w, r in zip(took, results): _settle(w[2], r)
+    except BaseException as e:
+        for w in took: _settle(w[2], e)
+    if len(_LAST_TURN) > 64: _LAST_TURN.clear()
+    _schedule()
+
+def _schedule() -> None:
+    with _WAIT_LOCK:
+        if _SCHEDULED[0] or not (ENGINES or _WAITING): return
+        _SCHEDULED[0] = True
     TORCH_POOL.submit(_drain_generate)
+
+def submit_generate(payload: dict, op: str = "generate"):
+    fut = Future()
+    with _WAIT_LOCK: _WAITING.append((op, payload, fut))
+    _schedule()
     return fut
+
+def _throttled(fn, every=0.05):
+    """Call fn at most every 50 ms: a partial answer is only worth sending as fast as someone can read it. Never fails the request."""
+    last = [0.0]
+    def call(*a):
+        now = time.monotonic()
+        if now - last[0] < every: return
+        last[0] = now
+        try: fn(*a)
+        except Exception as e: print(f"[torch-worker] partial answer not sent: {e}", flush=True)
+    return call
+
+class _TextStreamer:
+    """The `streamer` of generate(): hands over the text so far while it grows. `show(text)` also gets special tokens removed."""
+    def __init__(self, decode, show, prompt=True):
+        self.toks, self.skip, self.send = [], prompt, _throttled(lambda: show(decode(self.toks)))
+    def put(self, value):
+        if self.skip: self.skip = False; return  # generate() first hands over the prompt
+        self.toks.extend(value.reshape(-1).tolist()); self.send()
+    def end(self): pass
 
 # ---------------------------------------------------------------------------
 # PIPELINE-PARALLEL model SHARDING (two families: GPT-2 and Llama-style — the latter
@@ -1021,8 +1107,8 @@ def shard_load(cfg: dict) -> dict:
     # model wrapper collects every unkept module. Our SHARDS references keep the kept modules alive (the
     # tied head matrix survives on the last stage via lm_head even though the embedding is dropped there).
     SHARDS.pop(sid, None); _kv_drop(sid)  # replacing a live shard: drop the old modules + any live KV sessions
-    if len(SHARDS) >= MAX_RESIDENT_MODELS:  # bound VRAM, same as resident models
-        SHARDS.pop(next(iter(SHARDS)), None)
+    while len(SHARDS) >= MAX_RESIDENT_MODELS:  # bound VRAM, same as resident models; the coordinator reloads a stage it needs again
+        old = next(iter(SHARDS)); SHARDS.pop(old); SHARD_TOKS.pop(old, None); _kv_drop(old)
     del base, model
     _empty_cache()
     # bnb (int8/nf4) runs the matmul in fp16 and takes fp16 activations, so a quant stage casts the fp32 wire
@@ -1062,6 +1148,7 @@ def shard_forward(payload: dict) -> dict:
     sid = payload.get("id"); shard = SHARDS.get(sid)
     if shard is None:
         raise RuntimeError(f"shard {sid} not loaded — call shard_load first")
+    SHARDS[sid] = SHARDS.pop(sid)  # most recently used
     arch = shard["arch"]; first, last = shard["first"], shard["last"]
     hidden_dim = shard["hidden_dim"]
     session = payload.get("session")
@@ -1444,12 +1531,8 @@ def model_arch(cfg: dict) -> dict:
     return {"ok": True, "n_layer": int(getattr(c, "n_layer", getattr(c, "num_hidden_layers", 0))),
             "n_positions": int(getattr(c, "n_positions", getattr(c, "max_position_embeddings", 0)))}
 
-def model_chat(payload: dict) -> dict:
-    """Text in → text out. Tokenizes on the worker (it has the model's tokenizer), so a plain browser chat
-    page can talk to a served model without a JS tokenizer. Applies the model's chat template when present."""
-    mid = payload.get("id"); model = MODELS.get(mid)
-    if model is None:
-        raise RuntimeError(f"model {mid} not loaded — call /model/load first")
+def _chat_ids(mid, payload: dict) -> list:
+    """The prompt as token ids, in the model's own chat format when it has one. Leaves the tokenizer in _TOKS."""
     from transformers import AutoTokenizer
     if mid not in _TOKS:
         _TOKS[mid] = AutoTokenizer.from_pretrained(MODEL_NAMES.get(mid, mid))
@@ -1457,12 +1540,19 @@ def model_chat(payload: dict) -> dict:
     if tk is None:  # download-free push shipped no tokenizer files — don't reach the hub; steer to token-id API
         raise RuntimeError("no tokenizer for this download-free model — use /model/generate with token ids, "
                            "or re-push including the tokenizer files")
-    prompt = str(payload.get("prompt", ""))[:8000]
+    text = str(payload.get("prompt", ""))[:8000]
     if getattr(tk, "chat_template", None):  # instruct models (e.g. Qwen-Instruct) → use their chat format
-        text = tk.apply_chat_template([{"role": "user", "content": prompt}], tokenize=False, add_generation_prompt=True)
-    else:
-        text = prompt
-    enc = tk(text, return_tensors="pt").to(DEV)
+        text = tk.apply_chat_template([{"role": "user", "content": text}], tokenize=False, add_generation_prompt=True)
+    return tk(text)["input_ids"]
+
+def model_chat(payload: dict) -> dict:
+    """Text in → text out. Tokenizes on the worker (it has the model's tokenizer), so a plain browser chat
+    page can talk to a served model without a JS tokenizer. Applies the model's chat template when present."""
+    mid = payload.get("id"); model = MODELS.get(mid)
+    if model is None:
+        raise RuntimeError(f"model {mid} not loaded — call /model/load first")
+    ids = _chat_ids(mid, payload); tk = _TOKS[mid]
+    enc = {"input_ids": torch.tensor([ids], device=DEV)}; enc["attention_mask"] = torch.ones_like(enc["input_ids"])
     seq = enc["input_ids"].shape[1]
     n = max(1, min(int(payload.get("max_new_tokens", 96)), 1024))
     _check_ctx(model, seq, n)
@@ -1472,6 +1562,7 @@ def model_chat(payload: dict) -> dict:
         kw.update(do_sample=True, temperature=float(payload.get("temperature", 0.7)), top_p=float(payload.get("top_p", 0.9)))
     else:
         kw["do_sample"] = False
+    if payload.get("_partial"): kw["streamer"] = _TextStreamer(lambda t: tk.decode(t, skip_special_tokens=True), payload["_partial"])
     t0 = time.perf_counter()
     with torch.no_grad():
         out = model.generate(**enc, **kw)
@@ -1495,6 +1586,7 @@ def model_dispatch(op: str, payload: dict) -> dict:
         return _tensor_ops.run(payload, DEV)
     if op in ("stt", "tts", "world", "infer"):
         if MODAL is None: raise RuntimeError("speech/world models are unavailable on this worker")
+        if payload.get("_partial"): payload["_streamer"] = _TextStreamer
         return MODAL.dispatch(payload["op"] if op == "world" else op, payload)
     if op == "unload": _push_cleanup(payload.get("id")); _drop_model(payload.get("id")); return {"ok": True}
     if op == "shard_load": return shard_load(payload)
@@ -1920,7 +2012,7 @@ async def run():
                         print("[torch-worker] coordinator TLS cert is CA-trusted (system roots) — connected without a pin. "
                               "For a SELF-SIGNED coordinator, set MOREGPU_PIN from its join banner to fingerprint-pin it.")
                 node = {"id": NAME, "backend": NODE_BACKEND, "label": BACKEND, "os": platform.system().lower(),
-                        "caps": _caps(), "memMB": _free_mem_mb()}
+                        "caps": _caps(), "memMB": _free_mem_mb(), "prefixes": PREFIX_CACHE + PREFIX_CPU if PREFIX_CACHE else 0}
                 if PEER_TRANSPORT and _PEER_URL:  # advertise the peer endpoint so the coordinator can wire a direct ring
                     node["peer"] = {"url": _PEER_URL, "candidates": _PEER_CANDIDATES, "pub": PUBKEY_B64}
                 await ws.send(json.dumps({"t": "register", "joinToken": A.token, "pubkey": PUBKEY_B64, "node": node}))
@@ -1957,7 +2049,13 @@ async def run():
                     dispatch = train_dispatch if kind == "train" else model_dispatch
                     try:
                         payload = json.loads(unseal(key, mm["sealed"]).decode())
-                        if kind == "model" and mm["op"] == "generate" and MAX_BATCH > 1: res = await asyncio.wrap_future(submit_generate(payload))
+                        payload.pop("_partial", None)
+                        if payload.pop("stream", False):
+                            def partial(text, _id=reqId):  # called on the compute thread; the finished reply always carries the whole answer
+                                frame = {"t": "model_partial", "reqId": _id, "sealed": seal(key, json.dumps({"text": text}).encode())}
+                                loop.call_soon_threadsafe(lambda: spawn(ws_send(frame)))
+                            payload["_partial"] = partial
+                        if kind == "model" and mm["op"] in ("generate", "chat") and MAX_BATCH > 1: res = await asyncio.wrap_future(submit_generate(payload, mm["op"]))
                         else: res = await loop.run_in_executor(TORCH_POOL, _paced, dispatch, (mm["op"], payload), ceil, mm["op"] in _PACED_OPS)
                         sealed = seal(key, json.dumps(res).encode())
                         await ws_send({"t": reply, "reqId": reqId, "ok": True, "sealed": sealed})
@@ -2021,7 +2119,7 @@ async def run():
                                 # Awaiting serializes the reset AFTER any in-flight compute; heartbeats run on their
                                 # own task, so the connection stays live meanwhile.
                                 def _reset_session():
-                                    resident.clear(); MODELS.clear(); _PREFIX.clear(); MODAL and MODAL.models.clear(); SHARDS.clear(); SHARD_TOKS.clear(); SHARD_KV.clear()
+                                    _abort_engines(RuntimeError("worker disconnected")); resident.clear(); MODELS.clear(); _tensor_ops and _tensor_ops.KEPT.clear(); _PREFIX.clear(); MODAL and MODAL.models.clear(); SHARDS.clear(); SHARD_TOKS.clear(); SHARD_KV.clear()
                                     MOE_BB.clear(); MOE_EXPERTS.clear(); TRAIN.update(model=None, opt=None, step=0, trainable={})
                                     RING.clear(); MOE_WIRE.clear(); MOE_PEER.clear()  # a fresh coordinator session re-wires the ring/mesh after (re)load
                                     _empty_cache()

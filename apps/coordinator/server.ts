@@ -289,6 +289,7 @@ interface Worker {
   peer?: { url: string; pub: string; candidates?: string[] }; // PEER TRANSPORT (opt-in): worker's activation endpoint(s) + pubkey (candidates: reachable URLs in preference order — public/forwarded first, LAN last)
   reflexiveIp?: string; // the source IP the coordinator observed for this worker's control connection (a STUN-like hint for MOREGPU_PEER_PUBLIC)
   memMB?: number; // free memory the node last reported (VRAM on a GPU) — weights placement:"memory" shard splits
+  prefixes?: number; // prompts per model whose attention state this worker keeps, on the GPU and in main memory
   caps: Set<string>; // what this worker can host — 'kernel' (offloaded matmul/elementwise), 'shard' (a pipeline decoder-block slice), 'shardEnds' (first/last stage: embeddings/tokenizer/head), 'resident' (a whole model), 'train' (autograd). A WebGPU worker advertises {kernel,shard}; a torch worker gets them all.
 }
 // Capabilities a worker gets when it does NOT advertise a `caps` list (back-compat): a torch worker can do
@@ -331,7 +332,7 @@ function wireWorker(ws: WebSocket, reflexiveIp?: string) {
     if (m.t === 'register') {
       if (registered) return; // one register per socket
       if (!constEq(String(m.joinToken ?? ''), cfg.joinToken)) { ws.send(JSON.stringify({ t: 'denied', reason: 'bad join token' })); log('warn', 'worker rejected: bad join token'); ws.close(); return; }
-      const node = m.node as { id: string; backend: string; label: string; os: string; caps?: unknown; memMB?: unknown; peer?: { url: string; pub: string; candidates?: unknown } };
+      const node = m.node as { id: string; backend: string; label: string; os: string; caps?: unknown; memMB?: unknown; prefixes?: unknown; peer?: { url: string; pub: string; candidates?: unknown } };
       // CAPABILITY NEGOTIATION: a worker MAY advertise a `caps` list; otherwise derive from its label so old
       // torch/WebGPU workers keep working. Sanitized + capped. This is the authority that replaces label-sniffing.
       const advertised = Array.isArray(node.caps) ? (node.caps as unknown[]).filter((c): c is string => typeof c === 'string').map((c) => safeId(c)).slice(0, 16) : null;
@@ -358,7 +359,7 @@ function wireWorker(ws: WebSocket, reflexiveIp?: string) {
       if (!pubkey) { ws.send(JSON.stringify({ t: 'denied', reason: 'a valid Ed25519 signing public key is required' })); log('warn', `worker rejected: missing/invalid signing pubkey`); ws.close(); return; }
       registered = true; clearTimeout(authTimer);
       const wkey = await deriveWorkerKey(id, keyEpoch); // this worker's OWN sealing key — derived, never the master, never shared
-      workers.set(id, { id, backend: safeId(node.backend), label: safeId(node.label), os: safeId(node.os), ws, load1: 0, util: 0, duty: DUTY_HINT, ceil: DUTY_HINT, busy: false, joinedAt: Date.now(), shards: 0, units: 0, ops: 0, tokens: 0, errors: 0, consecErrors: 0, healthyBeats: 0, busyCount: 0, totalMs: 0, lastOps: 0, history: [], pubkey, pubkeyB64, key: wkey, keyEpoch, paused: false, pausedReason: null, memMB: memOf(node.memMB), peer, reflexiveIp, caps });
+      workers.set(id, { id, backend: safeId(node.backend), label: safeId(node.label), os: safeId(node.os), prefixes: Number.isInteger(node.prefixes) ? Math.max(0, Math.min(Number(node.prefixes), 256)) : undefined, ws, load1: 0, util: 0, duty: DUTY_HINT, ceil: DUTY_HINT, busy: false, joinedAt: Date.now(), shards: 0, units: 0, ops: 0, tokens: 0, errors: 0, consecErrors: 0, healthyBeats: 0, busyCount: 0, totalMs: 0, lastOps: 0, history: [], pubkey, pubkeyB64, key: wkey, keyEpoch, paused: false, pausedReason: null, memMB: memOf(node.memMB), peer, reflexiveIp, caps });
       // welcome still carries the key under `tenantKeyB64` (wire-compatible with existing workers + the fake fleet),
       // but it is now this worker's PER-WORKER derived key, plus the key epoch it was minted at.
       ws.send(JSON.stringify({ t: 'welcome', tenantKeyB64: b64e(wkey), epoch: keyEpoch, duty: DUTY_HINT }));
@@ -392,6 +393,10 @@ function wireWorker(ws: WebSocket, reflexiveIp?: string) {
       if (!registered) return;
       const e = pendingCache.get(String(m.id)); if (e && e.workerId === id) { pendingCache.delete(String(m.id)); e.cb({ ok: !!m.ok, error: m.error as string | undefined }); } // ignore a cached ack from a worker other than the home
 
+    } else if (m.t === 'model_partial') { // part of an answer that is still being written; bound to the asking worker like the reply
+      if (!registered) return;
+      const e = pendingModel.get(String(m.reqId));
+      if (e && e.workerId === id && m.sealed) e.partial?.(m.sealed as { iv: string; ct: string });
     } else if (m.t === 'train_reply' || m.t === 'model_reply') {
       if (!registered) return;
       const pm = m.t === 'train_reply' ? pendingTrain : pendingModel;
@@ -623,13 +628,11 @@ const pendingCache = new Map<string, { workerId: string; cb: (r: { ok: boolean; 
 // torch) — training is checked out-of-band vs a seeded reference; serving is checked vs transformers
 // exact-match by the client (examples/llm_serve.py).
 type RelayReply = { ok: boolean; sealed?: { iv: string; ct: string }; error?: string };
-type RelayPending = { workerId: string; cb: (r: RelayReply) => void };
+type RelayPending = { workerId: string; cb: (r: RelayReply) => void; partial?: (sealed: { iv: string; ct: string }) => void };
 const pendingTrain = new Map<string, RelayPending>();
 const pendingModel = new Map<string, RelayPending>();
 let relaySeq = 0;
 let trainingHome: string | null = null; // worker id hosting the single (non-DiLoCo) training session
-// TODO(review): a worker reports the resident MODELS it evicts on each load reply, but not evicted SHARDS, so
-// shardPlans can still point at a stage the worker no longer holds.
 type Task = 'text' | 'stt' | 'tts' | 'world' | 'infer';
 const MODAL_TASKS = ['stt', 'tts', 'world', 'infer'];
 const DTYPES = ['f32', 'f16', 'bf16'];
@@ -658,7 +661,7 @@ function dropReplica(mid: string, workerId: string): void {
 }
 
 /** Run one stateless serving call on the cheapest replica; if that worker is gone or evicted the model, try the next. */
-async function serveOn(mid: string, op: string, payload: Record<string, unknown>, tokens?: number[]): Promise<{ ok: true; worker: string; data: Record<string, unknown> } | { ok: false; error: string; status: number }> {
+async function serveOn(mid: string, op: string, payload: Record<string, unknown>, tokens?: number[], onPartial?: (data: Record<string, unknown>) => void, retryable = () => true): Promise<{ ok: true; worker: string; data: Record<string, unknown> } | { ok: false; error: string; status: number }> {
   const res = models.get(mid);
   if (!res) return { ok: false, error: `model ${mid} is not resident — POST /model/load first`, status: 409 };
   const t0 = Date.now();
@@ -674,8 +677,8 @@ async function serveOn(mid: string, op: string, payload: Record<string, unknown>
     const w = workers.get(id)!, rep = res.replicas.get(id)!;
     rep.active++;
     // index at dispatch, so a burst sharing one system prompt converges on one replica instead of scattering
-    if (tokens && w.caps.has('prefix')) prefixes.record(id, mid, tokens);
-    const r = await modelRPC(w, op, { ...payload, id: mid });
+    if (tokens && w.caps.has('prefix')) prefixes.record(id, mid, tokens, w.prefixes);
+    const r = await modelRPC(w, op, { ...payload, id: mid }, onPartial);
     rep.active--;
     if (r.ok) {
       rep.served++; stat.ok++; stat.seconds += (Date.now() - t0) / 1000;
@@ -685,6 +688,7 @@ async function serveOn(mid: string, op: string, payload: Record<string, unknown>
     error = r.error ?? 'unknown worker error'; status = 502;
     if (!/disconnected|send failed|not loaded/.test(error)) break; // the request itself failed; another replica would too
     dropReplica(mid, id);
+    if (!retryable()) break;
     if (res.replicas.size > 0) log('warn', `${mid}: replica ${id} unavailable (${error}) — retrying on another`);
   }
   stat.failed++;
@@ -693,8 +697,31 @@ async function serveOn(mid: string, op: string, payload: Record<string, unknown>
 /** A worker's refusal of a bad request is the caller's mistake (422); a lost worker, timeout or full GPU is ours (5xx). */
 const serveStatus = (error: string, status: number) => status === 502 && !/disconnected|send failed|not loaded|timeout|out of memory|device-side|bad model reply/i.test(error) ? 422 : status;
 
+/** Answer a serving call as server-sent events: a delta whenever the worker reports more text, then `done(data)`. The worker always
+ * reports the whole text so far, so if a replica is lost the next one simply catches up with what was already sent. A sampled
+ * answer cannot be repeated on another replica, so once part of it is out it is not retried. */
+function serveStream(mid: string, op: string, payload: Record<string, unknown>, delta: (text: string) => unknown, done: (r: { worker: string; data: Record<string, unknown> }) => unknown, failed: (error: string) => unknown): Response {
+  const enc = new TextEncoder();
+  let open = true, sent = '';
+  const body = new ReadableStream<Uint8Array>({
+    async start(c) {
+      const put = (o: unknown) => { if (open) try { c.enqueue(enc.encode(`data: ${o === '[DONE]' ? o : JSON.stringify(o)}\n\n`)); } catch { open = false; } };
+      const show = (text: string) => {
+        const whole = text.replace(/\uFFFD+$/, ''); // half of a multi-byte character: wait for the rest
+        if (whole.length > sent.length && whole.startsWith(sent)) { put(delta(whole.slice(sent.length))); sent = whole; }
+      };
+      const r = await serveOn(mid, op, { ...payload, stream: true }, undefined, (d) => show(String(d.text ?? '')), () => !(payload.do_sample && sent));
+      if (r.ok) { show(String(r.data.text ?? '')); put(done(r)); } else put(failed(r.error));
+      put('[DONE]');
+      if (open) try { c.close(); } catch { /* the client left */ }
+    },
+    cancel() { open = false; },
+  });
+  return new Response(body, { headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store' } });
+}
+
 /** Run one tensor program on the least busy worker (or the named one). Programs hold no state, so a lost worker is retried elsewhere. */
-async function tensorOn(program: Record<string, unknown>, only?: string): Promise<{ ok: true; worker: string; data: Record<string, unknown> } | { ok: false; error: string; status: number }> {
+async function tensorOn(program: Record<string, unknown>, only?: string, kept = false): Promise<{ ok: true; worker: string; data: Record<string, unknown> } | { ok: false; error: string; status: number }> {
   const tried = new Set<string>(), t0 = Date.now();
   const stat = serveStats.get('tensor') ?? { ok: 0, failed: 0, seconds: 0 };
   serveStats.set('tensor', stat);
@@ -707,8 +734,10 @@ async function tensorOn(program: Record<string, unknown>, only?: string): Promis
     const r = await modelRPC(w, 'tensor', program);
     if (r.ok) { stat.ok++; stat.seconds += (Date.now() - t0) / 1000; return { ok: true, worker: w.id, data: r.data ?? {} }; }
     error = r.error ?? 'unknown worker error'; status = serveStatus(error, 502);
+    if (/is not on this worker any more/.test(error)) status = 410; // a kept tensor is gone; the caller has to send or compute it again
     if (!/disconnected|send failed/.test(error)) break;
   }
+  if (kept) status = status === 503 || /disconnected|send failed/.test(error) ? 410 : status;
   stat.failed++;
   return { ok: false, error, status };
 }
@@ -762,29 +791,32 @@ const torchWorkers = () => activeFleet().filter((w) => w.label.includes('torch')
 // middle-stage runtime. The end stages (embeddings/tokenizer/head) additionally need 'shardEnds'. Used to place
 // shards; train/resident-serve/MoE stay on torchWorkers() (autograd / whole-model residency).
 const shardWorkers = () => activeFleet().filter((w) => w.caps.has('shard'));
-async function relayRPC(w: Worker, kind: 'train' | 'model', pend: Map<string, RelayPending>, op: string, payload: unknown): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
+async function relayRPC(w: Worker, kind: 'train' | 'model', pend: Map<string, RelayPending>, op: string, payload: unknown, onPartial?: (data: Record<string, unknown>) => void): Promise<{ ok: boolean; data?: Record<string, unknown>; error?: string }> {
   // Bail fast if the socket is already closed: a chunk sent AFTER onclose ran (e.g. the next push in a multi-chunk
   // stream, once onclose rejected the in-flight one) would otherwise sit in `pend` for the full RELAY_TIMEOUT_MS —
   // onclose won't fire again to reject it. Surfacing the disconnect immediately is what lets a stage retry promptly.
   if (w.ws.readyState !== WebSocket.OPEN) return { ok: false, error: `worker ${w.id} disconnected` };
   const reqId = `${kind}-${++relaySeq}`;
-  const sealed = await seal(w.key, new TextEncoder().encode(JSON.stringify(payload))); // this worker's per-worker key
   // Bind the reply to THIS worker's id, so another worker can't resolve someone else's RPC (see train_reply handler).
   // TODO(review): a timeout here only abandons the coordinator's wait — the worker keeps running the compute
   // (and, for a train op, may still commit optimizer/step state). Needs a cancel/epoch protocol (send an
   // abort frame, or a generation counter the worker checks between steps) so a timed-out round is truly voided.
-  const ack = new Promise<RelayReply>((res) => { const t = setTimeout(() => { pend.delete(reqId); res({ ok: false, error: `${kind} rpc timeout` }); }, RELAY_TIMEOUT_MS); pend.set(reqId, { workerId: w.id, cb: (r) => { clearTimeout(t); res(r); } }); });
+  let chain: Promise<void> = Promise.resolve(); // partial answers are unsealed in the order they arrive
+  const ack = new Promise<RelayReply>((res) => { const t = setTimeout(() => { pend.delete(reqId); res({ ok: false, error: `${kind} rpc timeout` }); }, RELAY_TIMEOUT_MS); pend.set(reqId, { workerId: w.id, cb: (r) => { clearTimeout(t); res(r); }, partial: onPartial && ((s) => { chain = chain.then(async () => onPartial(JSON.parse(new TextDecoder().decode(await unseal(w.key, s))) as Record<string, unknown>)).catch(() => {}); }) }); });
   // Resident serving + training run through this relay, NOT the kernel-shard path — so without accounting here
   // they'd never show in the per-worker contribution / trend (flat while you chat). Mark the node busy for the
   // op's duration; on success credit ONE op (the consistent activity currency) for actual COMPUTE ops only —
   // never for weight-transfer/control ops (push_*/load/unload/arch/shard_unload), which the worker only
   // receives, not computes (crediting those would make a downloading node look like a top contributor).
+  // Counted before sealing: that takes a while for a large payload, and requests arriving meanwhile must see this worker as taken.
   w.busyCount++; w.busy = true;
   try {
-    w.ws.send(JSON.stringify({ t: kind, reqId, op, sealed }));
-  } catch (e) { w.busyCount = Math.max(0, w.busyCount - 1); w.busy = w.busyCount > 0; return { ok: false, error: `send failed: ${e}` }; }
-  try {
+    try {
+      const sealed = await seal(w.key, new TextEncoder().encode(JSON.stringify(payload))); // this worker's per-worker key
+      w.ws.send(JSON.stringify({ t: kind, reqId, op, sealed }));
+    } catch (e) { pend.get(reqId)?.cb({ ok: false, error: `send failed: ${e}` }); pend.delete(reqId); }
     const r = await ack;
+    await chain;
     if (!r.ok) return { ok: false, error: r.error };
     if (!r.sealed) return { ok: true, data: {} };
     let data: Record<string, unknown>;
@@ -801,7 +833,7 @@ async function relayRPC(w: Worker, kind: 'train' | 'model', pend: Map<string, Re
 const SERVE_OPS = new Set(['forward', 'generate', 'chat', 'shard_forward', 'stt', 'tts', 'world', 'infer', 'tensor']);
 const TRAIN_OPS = new Set(['inner', 'step']);
 const trainRPC = (w: Worker, op: string, payload: unknown) => relayRPC(w, 'train', pendingTrain, op, payload);
-const modelRPC = (w: Worker, op: string, payload: unknown) => relayRPC(w, 'model', pendingModel, op, payload);
+const modelRPC = (w: Worker, op: string, payload: unknown, onPartial?: (data: Record<string, unknown>) => void) => relayRPC(w, 'model', pendingModel, op, payload, onPartial);
 
 // ── DOWNLOAD-FREE resident load: the COORDINATOR (admin box) fetches the weights from HF over HTTPS and
 // streams the raw file bytes to the worker; the worker stages them (in RAM when it has /dev/shm — Linux/Colab
@@ -1196,6 +1228,22 @@ async function streamStageToWorker(sid: string, model: string, push: boolean, co
 // another connected torch worker not already carrying a stage of this plan (or, if none free, bounded-wait for a
 // spare / the same id to reconnect), (re)stream it download-free via streamStageToWorker, and swap the worker in the
 // live plan. The caller (shardPipe) then restarts the forward on the healed plan.
+/** A connected worker evicted its stage to make room for another shard: load it there again. */
+const reloading = new Map<string, Promise<{ ok: boolean; error?: string }>>(); // requests that find the same stage missing share one reload
+function reloadStage(sid: string, idx: number): Promise<{ ok: boolean; error?: string }> {
+  const key = `${sid}#${idx}`, busy = reloading.get(key);
+  if (busy) return busy;
+  const p = loadStageAgain(sid, idx).finally(() => reloading.delete(key));
+  reloading.set(key, p);
+  return p;
+}
+async function loadStageAgain(sid: string, idx: number): Promise<{ ok: boolean; error?: string }> {
+  const st = shardPlans.get(sid)?.stages[idx], meta = shardStreams.get(sid), w = st && workers.get(st.worker);
+  if (!st || !meta || !w) return { ok: false, error: `shard ${sid}: stage ${idx} cannot be reloaded (re-shard)` };
+  const r = await streamStageToWorker(sid, meta.model, meta.push, meta.configText, meta.stPlan, st, w, false);
+  if (r.ok) log('info', `shard ${sid}: ${w.id} had evicted stage ${idx} (layers ${st.start}-${st.end}) — reloaded it`);
+  return r;
+}
 async function replaceStage(sid: string, failedIdx: number): Promise<{ ok: boolean; error?: string }> {
   const plan = shardPlans.get(sid);
   if (!plan || plan.stages.length === 0) return { ok: false, error: `shard ${sid} not loaded/ready` };
@@ -1350,7 +1398,7 @@ async function shardPipe(sid: string, input_ids: number[], returnLogits: boolean
     if (healed && cache) { await shardReset(sid, cache.session); ids = cache.seq ?? input_ids; epos = 0; }
     healed = false;
     // 2) run the pipe stage → stage
-    let carry: Record<string, unknown> = {}; let failedIdx = -1, failErr = '';
+    let carry: Record<string, unknown> = {}; let failedIdx = -1, failErr = '', reload = false;
     for (let i = 0; i < plan.stages.length; i++) {
       const st = plan.stages[i]; const w = workers.get(st.worker);
       if (!w) { failedIdx = i; failErr = `stage worker ${st.worker} disconnected`; break; }
@@ -1368,15 +1416,16 @@ async function shardPipe(sid: string, input_ids: number[], returnLogits: boolean
       const r = await modelRPC(w, 'shard_forward', payload);
       if (!r.ok) {
         // RPC failed: if the worker is GONE now (post-load churn) re-place + restart; a live worker's error is real.
-        if (!workers.has(st.worker)) { failedIdx = i; failErr = `shard_forward on ${st.worker} (stage ${i}) failed after disconnect: ${r.error}`; break; }
+        const evicted = workers.has(st.worker) && /^shard \S+ not loaded/.test(r.error ?? '');
+        if (!workers.has(st.worker) || evicted) { failedIdx = i; reload = evicted; failErr = evicted ? `stage ${i} was evicted from ${st.worker}` : `shard_forward on ${st.worker} (stage ${i}) failed after disconnect: ${r.error}`; break; }
         return { ok: false, error: `shard_forward failed on ${st.worker} (stage ${i}, layers ${st.start}-${st.end}): ${r.error}` };
       }
       carry = r.data!;
     }
     if (failedIdx < 0) return { ok: true, data: carry };
     if (replaces++ >= SHARD_STAGE_TRIES) return { ok: false, error: `${failErr}; re-placement exhausted after ${replaces} tries`, disconnected: true };
-    log('warn', `shard ${sid}: ${failErr} — re-placing stage ${failedIdx} onto a spare and resuming generation`);
-    const rr = await replaceStage(sid, failedIdx);
+    log('warn', `shard ${sid}: ${failErr} — ${reload ? 'loading it again' : `re-placing stage ${failedIdx} onto a spare`} and resuming generation`);
+    const rr = await (reload ? reloadStage : replaceStage)(sid, failedIdx);
     if (!rr.ok) return { ok: false, error: rr.error!, disconnected: true };
     healed = true; // loop → cached: reset+re-prefill; stateless: re-run input_ids
   }
@@ -1766,7 +1815,9 @@ async function openaiApi(req: Request, url: URL): Promise<Response> {
     if (!['json', 'text', 'verbose_json'].includes(format)) return fail(`response_format "${format}" is not supported — use json, text or verbose_json`, 400);
     const t = residentFor('stt', text('model'));
     if ('error' in t) return fail(t.error, t.status);
-    const r = await serveOn(t.mid, 'stt', { audio: b64e(new Uint8Array(await file.arrayBuffer())), language: text('language'), translate: url.pathname.endsWith('translations') });
+    const ask = { audio: b64e(new Uint8Array(await file.arrayBuffer())), language: text('language'), translate: url.pathname.endsWith('translations') };
+    if (text('stream') === 'true') return serveStream(t.mid, 'stt', ask, (delta) => ({ type: 'transcript.text.delta', delta }), (r) => ({ type: 'transcript.text.done', text: r.data.text }), (message) => ({ type: 'error', error: { message } }));
+    const r = await serveOn(t.mid, 'stt', ask);
     if (!r.ok) return fail(r.error, r.status);
     if (format === 'text') return new Response(`${r.data.text}\n`, { headers: { 'content-type': 'text/plain; charset=utf-8' } });
     return json(format === 'json' ? { text: r.data.text } : { text: r.data.text, duration: r.data.duration_s, segments: (r.data.segments as Record<string, unknown>[]).map((s, id) => ({ id, ...s })), worker: r.worker, ms: r.data.ms });
@@ -1818,7 +1869,7 @@ async function handler(req: Request, info?: Deno.ServeHandlerInfo): Promise<Resp
       : new Response('no TLS cert: coordinator is running MOREGPU_INSECURE=1 (plaintext ws://)\n', { status: 404, headers: { 'content-type': 'text/plain' } });
   }
   if (url.pathname === '/help') return json({ kernels: KERNELS, endpoints: ['/ (dashboard)', '/health', '/device', '/gpu', '/workers', 'POST /workers/:id/control', 'POST /submit (?async=1)', '/jobs', '/jobs/:id', '/logs', '/metrics',
-    'POST /model/load {model, task?: text|stt|tts|world|infer, dtype?, replicas?, push?, async?}', '/model/status', 'POST /model/infer', 'POST /tensor', 'POST /v1/embeddings', 'POST /model/forward|generate|chat|unload', 'POST /model/shard {placement?: even|memory}', 'POST /model/world/encode|surprise|rollout|plan', '/v1/models', 'POST /v1/audio/transcriptions|translations|speech'], workerSchedule: 'MOREGPU_SCHEDULE=always|idle-only|HH:MM-HH:MM', auth: 'admin endpoints require Authorization: Bearer <admin token>' });
+    'POST /model/load {model, task?: text|stt|tts|world|infer, dtype?, replicas?, push?, async?}', '/model/status', 'POST /model/infer', 'POST /tensor', 'POST /v1/embeddings', 'POST /model/forward|generate|chat {stream?}|unload', 'POST /model/shard {placement?: even|memory}', 'POST /model/world/encode|surprise|rollout|plan', '/v1/models', 'POST /v1/audio/transcriptions|translations|speech'], workerSchedule: 'MOREGPU_SCHEDULE=always|idle-only|HH:MM-HH:MM', auth: 'admin endpoints require Authorization: Bearer <admin token>' });
   // admin-gated
   if (['/gpu', '/device', '/workers', '/jobs', '/logs', '/metrics', '/weights', '/net'].some((p) => url.pathname === p || url.pathname.startsWith('/jobs/')) || url.pathname.startsWith('/workers/') || url.pathname.startsWith('/train/') || url.pathname.startsWith('/model/') || url.pathname.startsWith('/v1/') || (req.method === 'POST' && url.pathname === '/submit')) {
     if (!authOk(req)) return json({ error: 'unauthorized — send Authorization: Bearer <admin token>' }, 401);
@@ -2187,11 +2238,13 @@ async function handler(req: Request, info?: Deno.ServeHandlerInfo): Promise<Resp
   }
   // Text in → text out (the worker tokenizes with the model's own tokenizer). Powers the /chat page.
   if (req.method === 'POST' && url.pathname === '/model/chat') {
-    const body = await req.json().catch(() => ({})) as { id?: string; prompt?: string; max_new_tokens?: number; do_sample?: boolean; temperature?: number };
+    const body = await req.json().catch(() => ({})) as { id?: string; prompt?: string; max_new_tokens?: number; do_sample?: boolean; temperature?: number; top_p?: number; stream?: boolean };
     const t = residentFor('text', body.id);
     if ('error' in t) return json({ error: t.error, models: [...models.keys()] }, t.status);
     if (typeof body.prompt !== 'string' || !body.prompt.trim()) return json({ error: 'need {prompt}' }, 400);
-    const r = await serveOn(t.mid, 'chat', { prompt: body.prompt.slice(0, 8000), max_new_tokens: Math.max(1, Math.min(Number(body.max_new_tokens ?? 96), 1024)), do_sample: !!body.do_sample, temperature: body.temperature });
+    const ask = { prompt: body.prompt.slice(0, 8000), max_new_tokens: Math.max(1, Math.min(Number(body.max_new_tokens ?? 96), 1024)), do_sample: !!body.do_sample, temperature: body.temperature, top_p: body.top_p };
+    if (body.stream) return serveStream(t.mid, 'chat', ask, (delta) => ({ delta }), (r) => ({ done: true, worker: r.worker, ...r.data }), (error) => ({ error }));
+    const r = await serveOn(t.mid, 'chat', ask);
     return r.ok ? json({ ok: true, worker: r.worker, ...r.data }) : json({ error: r.error }, r.status);
   }
   if (req.method === 'POST' && url.pathname === '/model/unload') {
@@ -2227,11 +2280,18 @@ async function handler(req: Request, info?: Deno.ServeHandlerInfo): Promise<Resp
     const r = await serveOn(t.mid, 'infer', body);
     return r.ok ? json({ ok: true, worker: r.worker, ...r.data }) : json({ error: r.error }, serveStatus(r.error, r.status));
   }
-  //   POST /tensor { inputs, steps, outputs, grad?, seed?, worker? } → { outputs } (see docs/TENSORS_AND_MODELS.md)
+  //   POST /tensor { inputs, steps, outputs, grad?, seed?, worker?, keep?, free? } → { outputs, kept? } (see docs/TENSORS_AND_MODELS.md)
   if (req.method === 'POST' && url.pathname === '/tensor') {
     const { worker, ...program } = await req.json().catch(() => ({})) as Record<string, unknown> & { worker?: string };
     if (!Array.isArray(program.steps)) return json({ error: 'need {steps: [{op, args, out}], outputs: [names]}' }, 400);
-    const r = await tensorOn(program, worker);
+    // Kept tensors are named "<worker>/<handle>" outside, so a program that uses one goes to the worker that has it.
+    const homes = new Set<string>(), bare = (v: unknown) => { const s = String(v), at = s.lastIndexOf('/'); homes.add(s.slice(0, Math.max(0, at))); return s.slice(at + 1); };
+    const inputs = program.inputs && typeof program.inputs === 'object' ? Object.fromEntries(Object.entries(program.inputs as Record<string, Record<string, unknown>>).map(([k, v]) => [k, v && typeof v === 'object' && 'kept' in v ? { kept: bare(v.kept) } : v])) : {};
+    const free = Array.isArray(program.free) ? program.free.map(bare) : undefined;
+    if (worker !== undefined) homes.add(worker);
+    if (homes.size > 1) return json({ error: `the kept tensors of one program must be on one worker, not on ${[...homes].join(' and ')}` }, 400);
+    const r = await tensorOn({ ...program, inputs, free }, [...homes][0], homes.size > 0 && worker === undefined);
+    if (r.ok && r.data.kept) r.data.kept = Object.fromEntries(Object.entries(r.data.kept as Record<string, string>).map(([k, h]) => [k, `${r.worker}/${h}`]));
     return r.ok ? json({ ok: true, worker: r.worker, ...r.data }) : json({ error: r.error }, r.status);
   }
   if (url.pathname.startsWith('/v1/')) return openaiApi(req, url);

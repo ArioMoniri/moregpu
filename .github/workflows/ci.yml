@@ -130,7 +130,7 @@ jobs:
           pip install cryptography websockets numpy 'transformers>=4.44,<5' safetensors
 
       - name: Compile-check native code
-        run: python -m py_compile apps/worker/worker_torch.py apps/worker/modalities.py apps/worker/tensor_ops.py examples/*.py clients/python/moregpu/__init__.py
+        run: python -m py_compile apps/worker/worker_torch.py apps/worker/modalities.py apps/worker/tensor_ops.py apps/worker/batching.py examples/*.py clients/python/moregpu/__init__.py
 
       - name: Torch worker smoke (coordinator + CPU torch worker + verified kernels)
         run: bash scripts/smoke_torch.sh
