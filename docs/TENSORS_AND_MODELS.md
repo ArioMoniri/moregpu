@@ -103,7 +103,21 @@ One AWS `g6e.2xlarge` (NVIDIA L40S, 48 GB) with six worker pods sharing the GPU,
 | A pod deleted under 24 clients | 411 of 411 requests answered, same tokens |
 
 The six pods share one GPU, so this shows that sharding is correct, not that it is fast. Machines with several GPUs were not tested.
-The workers' default 60% duty ceiling was on.
+The workers' default 60% duty ceiling was on. These numbers are from before requests could join a running batch.
+
+On a 4-core cloud container without a GPU (`tests/live/wide_live.py`, Qwen2.5-0.5B in fp32, default 60% duty ceiling):
+
+| | |
+|---|---|
+| One request at a time | 9 tokens/s |
+| 8 at once, 16 at once | 24 and 31 tokens/s; 4 of 4 compared answers identical to running alone |
+| A 4-token request sent while a 192-token one is being written | answered in 0.6 s; the long one took 18 s |
+| A prompt of 1,500 tokens seen before | 0.13 s from the prefix cache, 3.0 s computed again |
+| A 1024×1024 matrix product, matrix sent / kept on the worker | 0.7 s / 0.005 s |
+| One tensor program split over two workers | 1.8 times as fast |
+| First words of a streamed transcript (Whisper tiny.en, 6 s clip) | 0.15 s |
+
+Joining batches, kept tensors, split programs and streaming have not been measured on a GPU yet.
 
 ## Operations
 
