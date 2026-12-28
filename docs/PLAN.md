@@ -30,7 +30,6 @@ routing; memory-weighted sharding; tensor programs; any Transformers model; cont
 | Item | Done when |
 |---|---|
 | Streaming speech out: audio in chunks | first chunk < 500 ms on a T4; the joined chunks equal the whole file |
-| Measure continuous batching on a GPU | 8 concurrent requests give ≥ 3× the tokens/s of one (2.6× on a 4-core CPU) |
 | V-JEPA 2-AC and V-JEPA 2.1 | rollout matches the reference repository to 1e-4 |
 | A commercially usable TTS model ([Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) is Apache-2.0) | round-trip word error rate ≤ 10 % |
 | Machines with several GPUs | the 3B sharding test runs with one GPU per stage and is faster than all stages on one |

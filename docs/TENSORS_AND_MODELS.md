@@ -105,19 +105,21 @@ One AWS `g6e.2xlarge` (NVIDIA L40S, 48 GB) with six worker pods sharing the GPU,
 The six pods share one GPU, so this shows that sharding is correct, not that it is fast. Machines with several GPUs were not tested.
 The workers' default 60% duty ceiling was on. These numbers are from before requests could join a running batch.
 
-On a 4-core cloud container without a GPU (`tests/live/wide_live.py`, Qwen2.5-0.5B in fp32, default 60% duty ceiling):
+Joining batches, kept tensors and streaming, December 2026, `tests/live/wide_live.py` with Qwen2.5-0.5B in fp32 and the default 60%
+duty ceiling. A10G: an AWS `g5.xlarge` whose two worker pods share the GPU. CPU: a 4-core cloud container.
 
-| | |
-|---|---|
-| One request at a time | 9 tokens/s |
-| 8 at once, 16 at once | 24 and 31 tokens/s; 4 of 4 compared answers identical to running alone |
-| A 4-token request sent while a 192-token one is being written | answered in 0.6 s; the long one took 18 s |
-| A prompt of 1,500 tokens seen before | 0.13 s from the prefix cache, 3.0 s computed again |
-| A 1024×1024 matrix product, matrix sent / kept on the worker | 0.7 s / 0.005 s |
-| One tensor program split over two workers | 1.8 times as fast |
-| First words of a streamed transcript (Whisper tiny.en, 6 s clip) | 0.15 s |
+| | A10G | CPU |
+|---|---|---|
+| One request at a time | 25 tokens/s | 9 tokens/s |
+| 8 at once | 115 tokens/s | 24 tokens/s |
+| 16 at once | 193 tokens/s | 31 tokens/s |
+| A 4-token request sent while a 192-token one is being written | 0.2 s; the long one took 7.7 s | 0.6 s; 18 s |
+| A 1,500-token prompt computed / from the prefix cache / after it moved to main memory | 131 / 59 / 60 ms | 3.0 s / 0.13 s / 0.13 s |
+| A 1024×1024 matrix product, matrix sent / kept on the worker | 0.18 / 0.01 s | 0.7 / 0.005 s |
+| One tensor program split over two workers | 1.3 times as fast (both share one GPU) | 1.8 times as fast |
+| First words of a streamed transcript (Whisper tiny.en, 6 s clip) | 0.05 s | 0.15 s |
 
-Joining batches, kept tensors, split programs and streaming have not been measured on a GPU yet.
+On both, 4 of 4 compared batched answers were identical to running alone. Reloading an evicted shard was tested on CPU only.
 
 ## Operations
 
