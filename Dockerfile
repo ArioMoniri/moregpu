@@ -12,7 +12,7 @@ LABEL org.opencontainers.image.description="MoreGPU coordinator — the admin se
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 
 WORKDIR /app
-COPY apps/coordinator/server.ts ./apps/coordinator/server.ts
+COPY apps/coordinator/server.ts apps/coordinator/placement.ts ./apps/coordinator/
 RUN deno cache apps/coordinator/server.ts
 
 # persist each pool's own tokens/key across restarts in a mounted volume

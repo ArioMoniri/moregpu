@@ -1,0 +1,7 @@
+# One model cache for all workers of the node, so a checkpoint is downloaded once and not once per pod.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: { name: moregpu-model-cache }
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: { requests: { storage: 100Gi } }
